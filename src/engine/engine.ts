@@ -485,11 +485,17 @@ export async function processInbound(
   const at = new Date();
   await db.insert(schema.messages).values({
     businessId, conversationId: conversation.id, direction: "in", kind: inb.kind, body: inb.text,
-    payload: inb.replyId ? { replyId: inb.replyId } : null, waMessageId: inb.waMessageId, sentBy: "customer", status: "received",
+    payload: inb.replyId || inb.mediaUrl ? { ...(inb.replyId ? { replyId: inb.replyId } : {}), ...(inb.mediaUrl ? { mediaUrl: inb.mediaUrl, mediaType: inb.mediaType } : {}) } : null,
+    waMessageId: inb.waMessageId, sentBy: "customer", status: "received",
   });
   await db.update(schema.conversations).set({
     lastInboundAt: at, lastMessageAt: at, lastMessageText: inb.text.slice(0, 120), unread: sql`${schema.conversations.unread} + 1`,
   }).where(eq(schema.conversations.id, conversation.id));
+
+  if (business.kind === "driving") {
+    const { handleDriving } = await import("@/driving/entry");
+    return handleDriving(business, contact, conversation, inb, now);
+  }
 
   if (!business.botEnabled) return;
 
@@ -523,9 +529,9 @@ export async function processInbound(
   }
 }
 
-const LOCK_MS = 25_000;
+export const LOCK_MS = 25_000;
 const BOT_RESUME_MS = 12 * 3600_000;
-async function lockConversation(id: string) {
+export async function lockConversation(id: string) {
   const db = await getDb();
   const deadline = Date.now() + LOCK_MS;
   while (Date.now() < deadline) {

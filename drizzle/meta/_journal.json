@@ -15,6 +15,13 @@
       "when": 1794893975531,
       "tag": "0001_conversation_lock_and_pause",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795890704400,
+      "tag": "0002_driving_school",
+      "breakpoints": true
     }
   ]
 }

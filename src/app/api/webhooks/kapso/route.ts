@@ -13,7 +13,8 @@ type KapsoMessage = {
   id?: string; type?: string; from?: string; text?: { body?: string };
   interactive?: { button_reply?: { id: string; title: string }; list_reply?: { id: string; title: string } };
   button?: { text?: string; payload?: string };
-  kapso?: { content?: string; statuses?: { status: string; errors?: { code: number; title?: string; message?: string }[] }[] };
+  image?: { caption?: string }; document?: { caption?: string; filename?: string };
+  kapso?: { content?: string; media_url?: string; media_data?: { content_type?: string }; statuses?: { status: string; errors?: { code: number; title?: string; message?: string }[] }[] };
 };
 type KapsoEvent = {
   message?: KapsoMessage;
@@ -35,6 +36,10 @@ function toInbound(m: KapsoMessage): Inbound {
   if (reply) return { kind: "reply", text: reply.title ?? reply.id, replyId: reply.id, waMessageId: m.id };
   if (m.type === "text") return { kind: "text", text: m.text?.body ?? "", waMessageId: m.id };
   if (m.type === "button") return { kind: "text", text: m.button?.text ?? "", waMessageId: m.id };
+  if ((m.type === "image" || m.type === "document") && m.kapso?.media_url) {
+    const caption = m.image?.caption ?? m.document?.caption ?? "";
+    return { kind: "media", text: caption || (m.type === "image" ? "[תמונה]" : `[קובץ ${m.document?.filename ?? ""}]`), mediaUrl: m.kapso.media_url, mediaType: m.kapso.media_data?.content_type ?? m.type, waMessageId: m.id };
+  }
   return { kind: "other", text: m.kapso?.content || `[${m.type ?? "הודעה"}]`, waMessageId: m.id };
 }
 

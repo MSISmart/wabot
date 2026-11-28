@@ -21,7 +21,8 @@ export async function deliver(
     .where(eq(schema.conversations.id, conversation.id));
 
   let status = "sent", waMessageId: string | null = null, error: string | null = null;
-  if (!isSimContact(contact.waId)) {
+  // Tests run without WhatsApp: WABOT_FAKE_SEND marks real-looking sends as sent.
+  if (!isSimContact(contact.waId) && process.env.WABOT_FAKE_SEND !== "1") {
     try {
       if (!business.phoneNumberId) throw new Error("לעסק אין מספר וואטסאפ מחובר");
       if (!kapsoConfigured()) throw new Error("KAPSO_API_KEY לא מוגדר");

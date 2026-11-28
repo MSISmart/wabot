@@ -65,6 +65,8 @@ export async function runDueJobs(limit = 25) {
       await logEvent(job.businessId, "error", "job_failed", `משימה מתוזמנת נכשלה (${job.type})`, { error: String(e) });
     }
   }
+  const { runDrivingJobs } = await import("@/driving/jobs");
+  await runDrivingJobs(now).catch((e) => logEvent(null, "error", "job_failed", "משימות בית הספר לנהיגה נכשלו", { error: String(e) }));
   // Past appointments become "completed".
   await db.update(schema.appointments).set({ status: "completed" })
     .where(and(inArray(schema.appointments.status, ["booked", "confirmed"]), lt(schema.appointments.endAt, now)));

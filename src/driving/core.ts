@@ -1,0 +1,270 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { DateTime } from "luxon";
+import { HebrewCalendar, flags } from "@hebcal/core";
+import { and, asc, eq, gt, gte, inArray, lt, lte, ne, sql } from "drizzle-orm";
+import { getDb, schema } from "@/db";
+import type { Business, Lesson, Student } from "@/db/schema";
+import { dayIndex } from "@/lib/time";
+import { drivingSettings, type DrivingSettings } from "./settings";
+
+export const settingsOf = (b: Business): DrivingSettings => drivingSettings(b.settings);
+export const nowIn = (b: Business): DateTime => DateTime.now().setZone(b.timezone);
+
+// ---------- phones, names, IDs ----------
+/** 050-123 4567 / +972501234567 / 972501234567 → 972501234567 */
+export function normPhone(p: string) {
+  const d = p.replace(/\D/g, "");
+  if (d.startsWith("972")) return d;
+  if (d.startsWith("0")) return "972" + d.slice(1);
+  return d;
+}
+export const fullName = (s: Pick<Student, "firstName" | "lastName">) => `${s.firstName} ${s.lastName}`.trim();
+
+/** Israeli ID check digit (Luhn-like). Accepts 5–9 digits, padded to 9. */
+export function validIsraeliId(raw: string) {
+  const d = raw.replace(/\D/g, "");
+  if (d.length < 5 || d.length > 9) return false;
+  const id = d.padStart(9, "0");
+  let sum = 0;
+  for (let i = 0; i < 9; i++) {
+    let n = +id[i] * ((i % 2) + 1);
+    if (n > 9) n -= 9;
+    sum += n;
+  }
+  return sum % 10 === 0 && !/^0+$/.test(id);
+}
+
+function idKey() {
+  const secret = process.env.ID_ENCRYPTION_KEY || process.env.AUTH_SECRET || "dev-only-secret-change-me";
+  return createHash("sha256").update("wabot-id:" + secret).digest();
+}
+/** ID numbers are stored encrypted (AES-256-GCM). The database alone never reveals them. */
+export function encryptId(plain: string) {
+  const iv = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", idKey(), iv);
+  const enc = Buffer.concat([c.update(plain, "utf8"), c.final()]);
+  return [iv, c.getAuthTag(), enc].map((b) => b.toString("base64")).join(".");
+}
+export function decryptId(token: string | null) {
+  if (!token) return "";
+  try {
+    const [iv, tag, enc] = token.split(".").map((x) => Buffer.from(x, "base64"));
+    const d = createDecipheriv("aes-256-gcm", idKey(), iv);
+    d.setAuthTag(tag);
+    return Buffer.concat([d.update(enc), d.final()]).toString("utf8");
+  } catch { return ""; }
+}
+
+// ---------- calendar ----------
+type DayInfo = { holiday?: string; erev?: string; chol?: string };
+const holidayCache = new Map<number, Map<string, DayInfo>>();
+export function israeliDays(year: number) {
+  let m = holidayCache.get(year);
+  if (m) return m;
+  m = new Map();
+  const evs = HebrewCalendar.calendar({ start: new Date(year, 0, 1), end: new Date(year, 11, 31), il: true });
+  for (const e of evs) {
+    const f = e.getFlags();
+    const g = e.getDate().greg();
+    const key = DateTime.fromObject({ year: g.getFullYear(), month: g.getMonth() + 1, day: g.getDate() }).toISODate()!;
+    const name = e.render("he").replace(/[֑-ׇ]/g, "");
+    const cur = m.get(key) ?? {};
+    if (f & flags.CHAG) cur.holiday = name;
+    else if (f & flags.EREV) cur.erev = name;
+    else if (f & flags.CHOL_HAMOED) cur.chol = name;
+    else continue;
+    m.set(key, cur);
+  }
+  holidayCache.set(year, m);
+  return m;
+}
+export const dayInfo = (dateISO: string) => israeliDays(+dateISO.slice(0, 4)).get(dateISO) ?? {};
+
+/** Opening ranges for one local date: an override beats a holiday, a holiday beats the weekly hours. */
+export function hoursFor(b: Business, dateISO: string): { ranges: [string, string][]; closedReason?: string } {
+  const st = settingsOf(b);
+  if (st.dayOverrides[dateISO]) return { ranges: st.dayOverrides[dateISO], closedReason: st.dayOverrides[dateISO].length ? undefined : "יום חופש" };
+  const info = dayInfo(dateISO);
+  if (st.blockHolidays && info.holiday) return { ranges: [], closedReason: info.holiday };
+  const d = DateTime.fromISO(dateISO, { zone: b.timezone });
+  if (st.blockHolidays && st.erevAsFriday && info.erev && dayIndex(d) !== 6) return { ranges: b.hours["5"] ?? [] };
+  const ranges = b.hours[String(dayIndex(d))] ?? [];
+  return { ranges, closedReason: ranges.length ? undefined : dayIndex(d) === 6 ? "שבת" : "יום לא פעיל" };
+}
+
+// ---------- availability ----------
+type Busy = { s: number; e: number };
+type Exec = Pick<Awaited<ReturnType<typeof getDb>>, "select">;
+export async function busyBetween(b: Business, from: Date, to: Date, exceptLessonId?: string, exec?: Exec): Promise<Busy[]> {
+  const db = exec ?? (await getDb());
+  const buf = settingsOf(b).bufferMinutes * 60_000;
+  const ls = await db.select({ s: schema.lessons.startAt, e: schema.lessons.endAt, id: schema.lessons.id }).from(schema.lessons).where(and(
+    eq(schema.lessons.businessId, b.id), inArray(schema.lessons.status, ["booked", "completed"]),
+    lt(schema.lessons.startAt, to), gt(schema.lessons.endAt, from),
+  ));
+  const bl = await db.select({ s: schema.blocks.startAt, e: schema.blocks.endAt }).from(schema.blocks).where(and(
+    eq(schema.blocks.businessId, b.id), lt(schema.blocks.startAt, to), gt(schema.blocks.endAt, from),
+  ));
+  return [
+    ...ls.filter((l) => l.id !== exceptLessonId).map((l) => ({ s: l.s.getTime() - buf, e: l.e.getTime() + buf })),
+    ...bl.map((x) => ({ s: x.s.getTime(), e: x.e.getTime() })),
+  ];
+}
+
+export const unitsToMinutes = (b: Business, units: number) => Math.round((settingsOf(b).unitMinutes * units) / 100);
+
+/** Free start times on a date for a lesson of `units`. Pure given busy + now. */
+export function freeSlots(b: Business, dateISO: string, units: number, busy: Busy[], now: DateTime): string[] {
+  const st = settingsOf(b);
+  const tz = b.timezone;
+  const day = DateTime.fromISO(dateISO, { zone: tz });
+  if (!day.isValid) return [];
+  if (day.startOf("day") > now.setZone(tz).startOf("day").plus({ days: st.maxDaysAhead })) return [];
+  const minutes = unitsToMinutes(b, units);
+  const earliest = now.plus({ hours: st.minLeadHours }).toMillis();
+  const out = new Set<string>();
+  for (const [from, to] of hoursFor(b, dateISO).ranges) {
+    const open = day.set({ hour: +from.slice(0, 2), minute: +from.slice(3), second: 0, millisecond: 0 });
+    const close = day.set({ hour: +to.slice(0, 2), minute: +to.slice(3), second: 0, millisecond: 0 });
+    // Candidates: a 20-minute grid, plus right after every busy period (so lessons can run back to back).
+    const cands: DateTime[] = [];
+    for (let t = open; t < close; t = t.plus({ minutes: 20 })) cands.push(t);
+    for (const x of busy) {
+      const t = DateTime.fromMillis(x.e, { zone: tz });
+      if (t > open && t < close) cands.push(t);
+    }
+    for (const t of cands) {
+      const s = t.toMillis(), e = s + minutes * 60_000;
+      if (e > close.toMillis() || s < earliest) continue;
+      if (busy.some((x) => s < x.e && e > x.s)) continue;
+      out.add(t.toFormat("HH:mm"));
+    }
+  }
+  return [...out].sort();
+}
+
+export async function slotsOn(b: Business, dateISO: string, units: number, now: DateTime = nowIn(b)) {
+  const day = DateTime.fromISO(dateISO, { zone: b.timezone });
+  const busy = await busyBetween(b, day.startOf("day").toJSDate(), day.endOf("day").toJSDate());
+  return freeSlots(b, dateISO, units, busy, now);
+}
+
+/** Next days with free time, for "when are you free?". */
+export async function openDays(b: Business, units: number, now: DateTime = nowIn(b), limit = 30) {
+  const st = settingsOf(b);
+  const busy = await busyBetween(b, now.toJSDate(), now.plus({ days: st.maxDaysAhead + 1 }).toJSDate());
+  const days: { date: string; slots: string[] }[] = [];
+  for (let i = 0; i <= st.maxDaysAhead && days.length < limit; i++) {
+    const date = now.plus({ days: i }).toISODate()!;
+    const slots = freeSlots(b, date, units, busy, now);
+    if (slots.length) days.push({ date, slots });
+  }
+  return days;
+}
+
+// ---------- booking ----------
+export type BookResult = { ok: true; lesson: Lesson } | { ok: false; reason: "taken" | "rules"; message: string };
+
+/** Student-side rules that sit on top of free time. Instructors bypass them. */
+export async function studentRuleCheck(b: Business, student: Student, dateISO: string): Promise<string | null> {
+  const st = settingsOf(b);
+  const db = await getDb();
+  if (student.status !== "active") return "notActive";
+  const future = await db.select({ id: schema.lessons.id, s: schema.lessons.startAt }).from(schema.lessons).where(and(
+    eq(schema.lessons.studentId, student.id), eq(schema.lessons.status, "booked"), gt(schema.lessons.startAt, new Date()),
+  ));
+  if (st.maxFutureLessons > 0 && future.length >= st.maxFutureLessons) return `max:${st.maxFutureLessons}`;
+  const sameDay = future.filter((l) => DateTime.fromJSDate(l.s, { zone: b.timezone }).toISODate() === dateISO).length;
+  if (st.maxLessonsPerDay > 0 && sameDay >= st.maxLessonsPerDay) return `day:${st.maxLessonsPerDay}`;
+  return null;
+}
+
+/**
+ * Books a lesson. A per-business transaction lock makes "check free, then insert" atomic,
+ * so two students tapping the same slot at the same moment can never both get it.
+ */
+export async function bookLesson(b: Business, input: {
+  student: Student; dateISO: string; time: string; units: number; source: Lesson["source"];
+  kind?: Lesson["kind"]; fixedPrice?: number | null; pickup?: string; ignoreHours?: boolean; now?: DateTime;
+}): Promise<BookResult> {
+  const db = await getDb();
+  const st = settingsOf(b);
+  const start = DateTime.fromISO(`${input.dateISO}T${input.time}`, { zone: b.timezone });
+  const end = start.plus({ minutes: unitsToMinutes(b, input.units) });
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${b.id}))`);
+    // Read inside the same transaction: the embedded database serializes transactions.
+    const busy = await busyBetween(b, start.startOf("day").toJSDate(), start.endOf("day").toJSDate(), undefined, tx);
+    const clash = busy.some((x) => start.toMillis() < x.e && end.toMillis() > x.s);
+    if (clash) return { ok: false as const, reason: "taken" as const, message: "השעה הזאת כבר תפוסה" };
+    if (!input.ignoreHours) {
+      const free = freeSlots(b, input.dateISO, input.units, busy, input.now ?? nowIn(b));
+      if (!free.includes(input.time)) return { ok: false as const, reason: "rules" as const, message: "השעה לא בתוך שעות הפעילות" };
+    }
+    const [lesson] = await tx.insert(schema.lessons).values({
+      businessId: b.id, studentId: input.student.id, kind: input.kind ?? "lesson", startAt: start.toJSDate(), endAt: end.toJSDate(),
+      units: input.units, pricePerUnit: st.unitPrice, fixedPrice: input.fixedPrice ?? null,
+      pickup: input.pickup ?? input.student.pickup ?? "", source: input.source,
+    }).returning();
+    return { ok: true as const, lesson };
+  });
+}
+
+export async function upcomingLessons(studentId: string, limit = 10) {
+  const db = await getDb();
+  return db.select().from(schema.lessons).where(and(
+    eq(schema.lessons.studentId, studentId), eq(schema.lessons.status, "booked"), gt(schema.lessons.startAt, new Date()),
+  )).orderBy(asc(schema.lessons.startAt)).limit(limit);
+}
+
+// ---------- money ----------
+/** What a lesson costs. A booked lesson whose time has passed counts as given unless marked otherwise. */
+export function lessonCost(l: Lesson, now = Date.now()) {
+  if (l.status === "cancelled" || l.status === "no_show") return l.charge ?? 0;
+  if (l.status === "completed" || (l.status === "booked" && l.endAt.getTime() <= now)) {
+    return l.fixedPrice ?? Math.round((l.units * l.pricePerUnit) / 100);
+  }
+  return 0;
+}
+export const lessonHappened = (l: Lesson, now = Date.now()) =>
+  l.status === "completed" || (l.status === "booked" && l.endAt.getTime() <= now);
+
+export type Balance = { charged: number; paid: number; balance: number; units: number; lessons: number; lastPaymentAt: Date | null; oldestUnpaidAt: Date | null };
+/** Recomputed from the records every time, never stored as a running total. */
+export async function balanceOf(studentId: string): Promise<Balance> {
+  const db = await getDb();
+  const ls = await db.select().from(schema.lessons).where(eq(schema.lessons.studentId, studentId)).orderBy(asc(schema.lessons.startAt));
+  const ps = await db.select().from(schema.payments).where(eq(schema.payments.studentId, studentId)).orderBy(asc(schema.payments.paidAt));
+  const now = Date.now();
+  const charged = ls.reduce((a, l) => a + lessonCost(l, now), 0);
+  const paid = ps.reduce((a, p) => a + p.amount, 0);
+  const given = ls.filter((l) => l.kind === "lesson" && lessonHappened(l, now));
+  // oldest charge not covered by payments (FIFO)
+  let covered = paid, oldestUnpaidAt: Date | null = null;
+  for (const l of ls) {
+    const c = lessonCost(l, now);
+    if (!c) continue;
+    if (covered >= c) { covered -= c; continue; }
+    oldestUnpaidAt = l.endAt; break;
+  }
+  return {
+    charged, paid, balance: charged - paid, units: given.reduce((a, l) => a + l.units, 0) / 100, lessons: given.length,
+    lastPaymentAt: ps.at(-1)?.paidAt ?? null, oldestUnpaidAt,
+  };
+}
+
+/** Lessons counted toward the 28-lesson minimum: given lessons in units, plus lessons taken with a previous instructor. */
+export const lessonsTowardTest = (s: Student, bal: Balance) => s.priorLessons + bal.units;
+
+export async function studentsOf(businessId: string) {
+  const db = await getDb();
+  return db.select().from(schema.students).where(and(eq(schema.students.businessId, businessId), ne(schema.students.status, "inactive")));
+}
+
+export async function lessonsBetween(b: Business, from: Date, to: Date) {
+  const db = await getDb();
+  return db.select({ l: schema.lessons, s: schema.students }).from(schema.lessons)
+    .innerJoin(schema.students, eq(schema.students.id, schema.lessons.studentId))
+    .where(and(eq(schema.lessons.businessId, b.id), gte(schema.lessons.startAt, from), lte(schema.lessons.startAt, to), inArray(schema.lessons.status, ["booked", "completed", "no_show"])))
+    .orderBy(asc(schema.lessons.startAt));
+}

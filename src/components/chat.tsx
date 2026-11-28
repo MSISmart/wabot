@@ -14,7 +14,7 @@ const time = (iso: string) => new Date(iso).toLocaleTimeString("he-IL", { hour: 
  *  - "sim": the user plays the customer against the real engine. Buttons are tappable.
  *  - "inbox": the user reads a real conversation and answers as the business.
  */
-export function Chat({ businessId, conversationId: initial, mode }: { businessId: string; conversationId: string | null; mode: "sim" | "inbox" }) {
+export function Chat({ businessId, conversationId: initial, mode, as = "student", placeholder }: { businessId: string; conversationId: string | null; mode: "sim" | "inbox"; as?: "student" | "instructor"; placeholder?: string }) {
   const [cid, setCid] = useState(initial);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [text, setText] = useState("");
@@ -32,9 +32,13 @@ export function Chat({ businessId, conversationId: initial, mode }: { businessId
 
   useEffect(() => {
     if (mode === "sim" && !initial) {
-      fetch(`/api/b/${businessId}/simulate`).then((r) => r.json()).then((j) => { setCid(j.conversationId); load(j.conversationId); });
+      fetch(`/api/b/${businessId}/simulate?as=${as}`).then((r) => r.json()).then((j) => { setCid(j.conversationId); load(j.conversationId); });
     } else load(cid);
-    const t = setInterval(() => { if (document.visibilityState === "visible") load(cidRef.current); }, 3000);
+    const t = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      if (!cidRef.current && mode === "sim") fetch(`/api/b/${businessId}/simulate?as=${as}`).then((r) => r.json()).then((j) => { if (j.conversationId) { setCid(j.conversationId); load(j.conversationId); } });
+      else load(cidRef.current);
+    }, 2500);
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -50,7 +54,7 @@ export function Chat({ businessId, conversationId: initial, mode }: { businessId
     setBusy(true); setErr("");
     try {
       if (mode === "sim") {
-        const r = await fetch(`/api/b/${businessId}/simulate`, { method: "POST", body: JSON.stringify(body) });
+        const r = await fetch(`/api/b/${businessId}/simulate`, { method: "POST", body: JSON.stringify({ ...body, as }) });
         if (!r.ok) throw new Error();
         const j = await r.json();
         setCid(j.conversationId);
@@ -135,7 +139,7 @@ export function Chat({ businessId, conversationId: initial, mode }: { businessId
         <form className="flex gap-2 border-t border-line bg-surface p-2.5"
           onSubmit={(e) => { e.preventDefault(); const t = text.trim(); if (t) { setText(""); send({ text: t }); } }}>
           <input className="input" value={text} onChange={(e) => setText(e.target.value)} aria-label="הודעה"
-            placeholder={mode === "sim" ? "הודעה בתור לקוח" : "תשובה ללקוח (הבוט יושהה בשיחה הזאת)"} />
+            placeholder={placeholder ?? (mode === "sim" ? "הודעה בתור לקוח" : "תשובה ללקוח (הבוט יושהה בשיחה הזאת)")} />
           <button className="btn btn-primary" disabled={busy || !text.trim()}>שליחה</button>
           {mode === "sim" && (
             <button type="button" className="btn btn-quiet" disabled={busy} onClick={() => send({ reset: true })}>שיחה חדשה</button>

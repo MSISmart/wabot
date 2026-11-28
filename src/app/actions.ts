@@ -64,10 +64,13 @@ export async function createBusinessAction(f: FormData) {
   await requireAdmin();
   const name = s(f, "name");
   if (!name) back("/admin", "error", "חסר שם לעסק");
-  const b = await createBusiness({ name, address: s(f, "address"), ownerPhone: s(f, "ownerPhone").replace(/\D/g, "") });
+  const kind = s(f, "kind") === "driving" ? "driving" : "general";
+  const b = await createBusiness({ name, kind, address: s(f, "address"), ownerPhone: normPhoneInput(s(f, "ownerPhone")) });
   await logEvent(b.id, "info", "business_created", `העסק "${name}" נוצר`);
-  redirect(`/b/${b.id}/settings?ok=${encodeURIComponent("העסק נוצר. כדאי לעדכן שירותים ושעות פעילות")}`);
+  redirect(`/b/${b.id}/settings?ok=${encodeURIComponent(kind === "driving" ? "בית הספר נוצר. כדאי לעבור על ההגדרות לפי שאלון ההתאמה" : "העסק נוצר. כדאי לעדכן שירותים ושעות פעילות")}`);
 }
+const normPhoneInput = (p: string) => { const d = p.replace(/\D/g, ""); return d.startsWith("0") ? "972" + d.slice(1) : d; };
+
 export async function deleteBusinessAction(bid: string, f: FormData) {
   await requireAdmin();
   const { business } = await requireBusiness(bid);
@@ -107,7 +110,7 @@ export async function saveBusinessAction(bid: string, f: FormData) {
   if (!name) back(`/b/${bid}/settings`, "error", "חסר שם לעסק");
   const db = await getDb();
   await db.update(schema.businesses).set({
-    name, address: s(f, "address"), about: s(f, "about").slice(0, 4000), ownerPhone: s(f, "ownerPhone").replace(/\D/g, ""),
+    name, address: s(f, "address"), about: s(f, "about").slice(0, 4000), ownerPhone: normPhoneInput(s(f, "ownerPhone")),
   }).where(eq(schema.businesses.id, bid));
   back(`/b/${bid}/settings`, "ok", "פרטי העסק נשמרו");
 }

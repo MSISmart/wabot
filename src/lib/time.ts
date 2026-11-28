@@ -36,7 +36,8 @@ export function parseDay(text: string, now: DateTime): string | null {
   }
   for (let i = 0; i < 7; i++) {
     if (new RegExp(`(^|\\s|ב|ל)(יום\\s+)?${DAY_NAMES[i]}($|\\s|[,.!?])`).test(t)) {
-      for (let k = 0; k < 7; k++) {
+      // A weekday name means its next occurrence. Said on that same weekday it means next week ("היום" means today).
+      for (let k = 1; k <= 7; k++) {
         const d = now.plus({ days: k });
         if (dayIndex(d) === i) return d.toISODate();
       }

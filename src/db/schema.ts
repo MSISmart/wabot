@@ -7,6 +7,7 @@ const created = () => ts("created_at").notNull().defaultNow();
 
 export type Hours = Record<string, [string, string][]>; // "0" = Sunday ... "6" = Saturday
 export type BizSettings = {
+  driving?: import("../driving/settings").DrivingSettings;
   slotMinutes: number;
   leadMinutes: number;
   maxDaysAhead: number;
@@ -19,6 +20,7 @@ export type BizSettings = {
 export const businesses = pgTable("businesses", {
   id: id(),
   name: text("name").notNull(),
+  kind: text("kind").$type<"general" | "driving">().notNull().default("general"),
   timezone: text("timezone").notNull().default("Asia/Jerusalem"),
   address: text("address").notNull().default(""),
   about: text("about").notNull().default(""),
@@ -145,6 +147,90 @@ export const webhookEvents = pgTable("webhook_events", {
   key: text("key").primaryKey(),
   createdAt: created(),
 });
+
+// ---------- driving school ----------
+export type FlowState = { flow: "idle" | "registering" | "booking" | "cancelling" | "confirm"; data: Record<string, unknown>; at: number };
+
+export const students = pgTable("students", {
+  id: id(),
+  businessId: uuid("business_id").notNull().references(() => businesses.id, { onDelete: "cascade" }),
+  contactId: uuid("contact_id").references(() => contacts.id, { onDelete: "set null" }),
+  phone: text("phone").notNull(),
+  firstName: text("first_name").notNull().default(""),
+  lastName: text("last_name").notNull().default(""),
+  street: text("street").notNull().default(""),
+  houseNumber: text("house_number").notNull().default(""),
+  city: text("city").notNull().default(""),
+  gear: text("gear").$type<"manual" | "auto" | "">().notNull().default(""),
+  idNumberEnc: text("id_number_enc"),
+  idLast4: text("id_last4").notNull().default(""),
+  idMediaUrl: text("id_media_url"),
+  idStatus: text("id_status").$type<DocStatus>().notNull().default("missing"),
+  sms1Status: text("sms1_status").$type<DocStatus>().notNull().default("missing"),
+  sms1MediaUrl: text("sms1_media_url"),
+  sms2Status: text("sms2_status").$type<DocStatus>().notNull().default("missing"),
+  sms2MediaUrl: text("sms2_media_url"),
+  status: text("status").$type<StudentStatus>().notNull().default("registering"),
+  rejectReason: text("reject_reason").notNull().default(""),
+  priorLessons: integer("prior_lessons").notNull().default(0),
+  pickup: text("pickup").notNull().default(""),
+  notes: text("notes").notNull().default(""),
+  flow: jsonb("flow").$type<FlowState>(),
+  welcomedAt: ts("welcomed_at"),
+  lastPaymentReminderAt: ts("last_payment_reminder_at"),
+  testDate: text("test_date"),
+  createdAt: created(),
+}, (t) => [uniqueIndex("students_biz_phone").on(t.businessId, t.phone)]);
+
+export const lessons = pgTable("lessons", {
+  id: id(),
+  businessId: uuid("business_id").notNull().references(() => businesses.id, { onDelete: "cascade" }),
+  studentId: uuid("student_id").notNull().references(() => students.id, { onDelete: "cascade" }),
+  kind: text("kind").$type<"lesson" | "internal_test" | "external_test">().notNull().default("lesson"),
+  startAt: ts("start_at").notNull(),
+  endAt: ts("end_at").notNull(),
+  units: integer("units_x100").notNull(), // 1 unit = 100, a lesson and a half = 150
+  pricePerUnit: integer("price_per_unit").notNull(), // price at booking time, never changes later
+  fixedPrice: integer("fixed_price"), // tests and special lessons: overrides units × price
+  status: text("status").$type<"booked" | "completed" | "cancelled" | "no_show">().notNull().default("booked"),
+  charge: integer("charge"), // for cancelled / no_show: what the student owes (null = undecided = 0)
+  pickup: text("pickup").notNull().default(""),
+  source: text("source").$type<"bot" | "instructor" | "dashboard">().notNull().default("bot"),
+  notes: text("notes").notNull().default(""),
+  cancelledAt: ts("cancelled_at"),
+  cancelledBy: text("cancelled_by"),
+  reminderSentAt: ts("reminder_sent_at"),
+  createdAt: created(),
+}, (t) => [index("lessons_biz_start").on(t.businessId, t.startAt), index("lessons_student").on(t.studentId)]);
+
+export const payments = pgTable("payments", {
+  id: id(),
+  businessId: uuid("business_id").notNull().references(() => businesses.id, { onDelete: "cascade" }),
+  studentId: uuid("student_id").notNull().references(() => students.id, { onDelete: "cascade" }),
+  amount: integer("amount").notNull(),
+  method: text("method").notNull().default(""),
+  paidAt: ts("paid_at").notNull().defaultNow(),
+  receivedBy: text("received_by").$type<"whatsapp" | "dashboard">().notNull().default("dashboard"),
+  notes: text("notes").notNull().default(""),
+  receiptId: text("receipt_id"),
+  createdAt: created(),
+}, (t) => [index("payments_student").on(t.studentId)]);
+
+export const blocks = pgTable("blocks", {
+  id: id(),
+  businessId: uuid("business_id").notNull().references(() => businesses.id, { onDelete: "cascade" }),
+  startAt: ts("start_at").notNull(),
+  endAt: ts("end_at").notNull(),
+  reason: text("reason").notNull().default(""),
+  createdAt: created(),
+}, (t) => [index("blocks_biz_start").on(t.businessId, t.startAt)]);
+
+export type DocStatus = "missing" | "pending" | "approved" | "rejected";
+export type StudentStatus = "registering" | "pending_approval" | "active" | "rejected" | "passed" | "inactive";
+export type Student = typeof students.$inferSelect;
+export type Lesson = typeof lessons.$inferSelect;
+export type Payment = typeof payments.$inferSelect;
+export type Block = typeof blocks.$inferSelect;
 
 export type Business = typeof businesses.$inferSelect;
 export type User = typeof users.$inferSelect;

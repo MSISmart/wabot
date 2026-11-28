@@ -4,11 +4,13 @@ import { and, asc, count, desc, eq, gte, inArray, lt } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import { PageHead } from "@/components/flash";
 import { requireBusiness } from "@/lib/auth";
+import { DrivingToday } from "@/components/driving-today";
 import { DAY_NAMES, dayIndex, fmtTime } from "@/lib/time";
 
 export default async function Today({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const { business } = await requireBusiness(id);
+  if (business.kind === "driving") return <DrivingToday business={business} />;
   const db = await getDb();
   const tz = business.timezone;
   const now = DateTime.now().setZone(tz);

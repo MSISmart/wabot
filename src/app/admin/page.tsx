@@ -56,7 +56,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
                 const w = of(waiting, b.id), e = of(errors, b.id);
                 return (
                   <tr key={b.id} className="border-b border-line last:border-0 hover:bg-paper">
-                    <td className="px-4 py-3"><Link href={`/b/${b.id}`} className="font-medium text-bottle hover:underline">{b.name}</Link></td>
+                    <td className="px-4 py-3"><Link href={`/b/${b.id}`} className="font-medium text-bottle hover:underline">{b.name}</Link>{b.kind === "driving" && <span className="mr-2 text-[0.76rem] text-muted">מורה נהיגה</span>}</td>
                     <td className="px-3">{b.phoneNumberId ? <span className="tag tag-on" dir="ltr">{b.displayPhone ?? "מחובר"}</span> : <span className="tag tag-warn">לא מחובר</span>}</td>
                     <td className="px-3">{b.botEnabled ? <span className="tag tag-on">פעיל</span> : <span className="tag tag-off">כבוי</span>}</td>
                     <td className="px-3 tabular-nums">{of(msgCounts, b.id)}</td>
@@ -81,9 +81,11 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
           <h2 className="mb-1">הוספת עסק</h2>
           <p className="hint mb-4">העסק נוצר עם אוטומציית קביעת תורים, שעות פעילות ברירת מחדל ושירות אחד. את הכל אפשר לערוך אחר כך.</p>
           <form action={createBusinessAction} className="space-y-3">
+            <div><label className="label" htmlFor="kind">סוג</label>
+              <select id="kind" name="kind" className="input"><option value="general">עסק עם קביעת תורים</option><option value="driving">מורה נהיגה</option></select></div>
             <div><label className="label" htmlFor="name">שם העסק</label><input id="name" name="name" required className="input" /></div>
             <div><label className="label" htmlFor="address">כתובת</label><input id="address" name="address" className="input" /></div>
-            <div><label className="label" htmlFor="ownerPhone">וואטסאפ של בעל העסק, להתראות</label><input id="ownerPhone" name="ownerPhone" dir="ltr" placeholder="972501234567" className="input" /></div>
+            <div><label className="label" htmlFor="ownerPhone">וואטסאפ של בעל העסק (מורה נהיגה: ממנו הוא שולח פקודות)</label><input id="ownerPhone" name="ownerPhone" dir="ltr" placeholder="972501234567" className="input" /></div>
             <Submit>הוספת העסק</Submit>
           </form>
         </section>

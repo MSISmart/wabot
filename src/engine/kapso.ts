@@ -54,12 +54,15 @@ export function toWhatsAppPayload(to: string, m: OutMsg) {
           },
         },
       };
+    case "image":
+      return { ...base, type: "image", image: { link: m.link, ...(m.caption ? { caption: clip(m.caption, 1024) } : {}) } };
     case "template":
       return {
         ...base, type: "template",
         template: {
           name: m.name, language: { code: m.language },
-          ...(m.params.length ? { components: [{ type: "body", parameters: m.params.map((t) => ({ type: "text", text: t })) }] } : {}),
+          // Template parameters may not contain new lines, tabs or 4+ spaces.
+          ...(m.params.length ? { components: [{ type: "body", parameters: m.params.map((t) => ({ type: "text", text: clip(t.replace(/[\n\t]+/g, " | ").replace(/ {4,}/g, "   "), 1000) })) }] } : {}),
         },
       };
   }

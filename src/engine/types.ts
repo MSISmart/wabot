@@ -30,10 +30,13 @@ export type OutMsg =
   | { type: "text"; text: string }
   | { type: "buttons"; text: string; buttons: { id: string; title: string }[] }
   | { type: "list"; text: string; button: string; rows: { id: string; title: string; description?: string }[] }
-  | { type: "template"; name: string; language: string; params: string[]; text: string };
+  | { type: "template"; name: string; language: string; params: string[]; text: string }
+  | { type: "image"; link: string; caption: string; text: string };
 
 export type Inbound = {
-  kind: "text" | "reply" | "other";
+  kind: "text" | "reply" | "media" | "other";
+  mediaUrl?: string;
+  mediaType?: string;
   text: string;
   replyId?: string;
   waMessageId?: string;

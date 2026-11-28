@@ -8,12 +8,13 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   const { id } = await params;
   const access = await apiBusiness(id);
   if (!access) return new Response("unauthorized", { status: 401 });
-  const body = (await req.json()) as { text?: string; replyId?: string; reset?: boolean };
-  const waId = `sim-${access.user.id.slice(0, 8)}`;
+  const body = (await req.json()) as { text?: string; replyId?: string; reset?: boolean; as?: "instructor" | "student" };
+  const waId = body.as === "instructor" ? `sim-i-${access.user.id.slice(0, 8)}` : `sim-${access.user.id.slice(0, 8)}`;
   const db = await getDb();
 
   if (body.reset) {
     await db.delete(schema.contacts).where(and(eq(schema.contacts.businessId, id), eq(schema.contacts.waId, waId)));
+    await db.delete(schema.students).where(and(eq(schema.students.businessId, id), eq(schema.students.phone, waId)));
     return Response.json({ conversationId: null });
   }
   const text = (body.text ?? "").slice(0, 1000);
@@ -25,13 +26,13 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   return Response.json({ conversationId: c?.id ?? null });
 }
 
-export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
+export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const access = await apiBusiness(id);
   if (!access) return new Response("unauthorized", { status: 401 });
   const db = await getDb();
   const [c] = await db.select({ id: schema.conversations.id }).from(schema.conversations)
     .innerJoin(schema.contacts, eq(schema.contacts.id, schema.conversations.contactId))
-    .where(and(eq(schema.contacts.businessId, id), eq(schema.contacts.waId, `sim-${access.user.id.slice(0, 8)}`))).limit(1);
+    .where(and(eq(schema.contacts.businessId, id), eq(schema.contacts.waId, new URL(req.url).searchParams.get("as") === "instructor" ? `sim-i-${access.user.id.slice(0, 8)}` : `sim-${access.user.id.slice(0, 8)}`))).limit(1);
   return Response.json({ conversationId: c?.id ?? null });
 }

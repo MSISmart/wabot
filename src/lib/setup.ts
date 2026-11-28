@@ -2,6 +2,7 @@ import bcrypt from "bcryptjs";
 import { getDb, schema } from "@/db";
 import { defaultHours, defaultSettings } from "./defaults";
 import { getTemplate } from "@/engine/templates";
+import { defaultDrivingSettings } from "@/driving/settings";
 
 export async function addAutomationFromTemplate(businessId: string, key: string) {
   const t = getTemplate(key);
@@ -14,8 +15,16 @@ export async function addAutomationFromTemplate(businessId: string, key: string)
 }
 
 /** Creates a business that works out of the box: default hours, the appointments automation and starter services. */
-export async function createBusiness(input: { name: string; address?: string; ownerPhone?: string; services?: { name: string; durationMin: number; price?: number }[] }) {
+export async function createBusiness(input: { name: string; kind?: "general" | "driving"; address?: string; ownerPhone?: string; services?: { name: string; durationMin: number; price?: number }[] }) {
   const db = await getDb();
+  if (input.kind === "driving") {
+    const [b] = await db.insert(schema.businesses).values({
+      name: input.name, kind: "driving", address: input.address ?? "", ownerPhone: (input.ownerPhone ?? "").replace(/\D/g, ""),
+      hours: { "0": [["07:00", "20:00"]], "1": [["07:00", "20:00"]], "2": [["07:00", "20:00"]], "3": [["07:00", "20:00"]], "4": [["07:00", "20:00"]], "5": [["07:00", "13:00"]], "6": [] },
+      settings: { ...defaultSettings, aiEnabled: true, reminderHours: 24, driving: structuredClone(defaultDrivingSettings) },
+    }).returning();
+    return b;
+  }
   const [b] = await db.insert(schema.businesses).values({
     name: input.name, address: input.address ?? "", ownerPhone: input.ownerPhone ?? "",
     hours: structuredClone(defaultHours), settings: { ...defaultSettings },

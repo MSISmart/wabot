@@ -15,6 +15,9 @@ export default async function BusinessLayout({ children, params }: { children: R
   const [{ n: attention }] = await db.select({ n: count() }).from(schema.conversations)
     .where(and(eq(schema.conversations.businessId, id), or(eq(schema.conversations.needsHuman, true), gt(schema.conversations.unread, 0))));
   const base = `/b/${id}`;
+  const [{ n: pending }] = business.kind === "driving"
+    ? await db.select({ n: count() }).from(schema.students).where(and(eq(schema.students.businessId, id), eq(schema.students.status, "pending_approval")))
+    : [{ n: 0 }];
 
   return (
     <div className="min-h-screen md:flex">
@@ -33,11 +36,21 @@ export default async function BusinessLayout({ children, params }: { children: R
         </div>
         <nav className="flex gap-1 overflow-x-auto px-3 pb-3 md:flex-1 md:flex-col md:overflow-visible" aria-label="ניווט ראשי">
           <NavLink href={base} exact>היום</NavLink>
-          <NavLink href={`${base}/appointments`}>תורים</NavLink>
+          {business.kind === "driving" ? (
+            <>
+              <NavLink href={`${base}/students`}>
+                תלמידים {pending > 0 && <span className="rounded-full bg-[#f5b93f] px-1.5 text-[0.72rem] font-semibold text-bottle-deep">{pending}</span>}
+              </NavLink>
+              <NavLink href={`${base}/schedule`}>לוז</NavLink>
+              <NavLink href={`${base}/payments`}>תשלומים</NavLink>
+            </>
+          ) : (
+            <NavLink href={`${base}/appointments`}>תורים</NavLink>
+          )}
           <NavLink href={`${base}/inbox`}>
             שיחות {attention > 0 && <span className="rounded-full bg-[#f5b93f] px-1.5 text-[0.72rem] font-semibold text-bottle-deep">{attention}</span>}
           </NavLink>
-          <NavLink href={`${base}/automations`}>אוטומציות</NavLink>
+          {business.kind !== "driving" && <NavLink href={`${base}/automations`}>אוטומציות</NavLink>}
           <NavLink href={`${base}/simulator`}>בדיקת הבוט</NavLink>
           <NavLink href={`${base}/settings`}>הגדרות</NavLink>
           <NavLink href={`${base}/logs`}>יומן אירועים</NavLink>

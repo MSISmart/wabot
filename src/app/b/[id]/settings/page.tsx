@@ -8,6 +8,7 @@ import { Flash, PageHead } from "@/components/flash";
 import { CopyField, Submit } from "@/components/ui";
 import { kapsoConfigured } from "@/engine/kapso";
 import { aiConfigured, aiModel } from "@/engine/ai";
+import { DrivingSettings } from "@/components/driving-settings";
 import { requireBusiness } from "@/lib/auth";
 import { appUrl } from "@/lib/defaults";
 import { DAY_NAMES } from "@/lib/time";
@@ -31,7 +32,7 @@ export default async function Settings({ params, searchParams }: { params: Promi
         <h2 className="mb-4">פרטי העסק</h2>
         <form action={saveBusinessAction.bind(null, id)} className="grid gap-4 sm:grid-cols-2">
           <div><label className="label" htmlFor="name">שם העסק</label><input id="name" name="name" defaultValue={b.name} required className="input" /></div>
-          <div><label className="label" htmlFor="ownerPhone">וואטסאפ של בעל העסק, להתראות</label><input id="ownerPhone" name="ownerPhone" defaultValue={b.ownerPhone} dir="ltr" placeholder="972501234567" className="input" /></div>
+          <div><label className="label" htmlFor="ownerPhone">{b.kind === "driving" ? "הטלפון שלך (ממנו שולחים פקודות לבוט)" : "וואטסאפ של בעל העסק, להתראות"}</label><input id="ownerPhone" name="ownerPhone" defaultValue={b.ownerPhone} dir="ltr" placeholder="972501234567" className="input" /></div>
           <div className="sm:col-span-2"><label className="label" htmlFor="address">כתובת</label><input id="address" name="address" defaultValue={b.address} className="input" /></div>
           <div className="sm:col-span-2"><label className="label" htmlFor="about">מידע לעונה האוטומטי: שאלות נפוצות, מחירים, מדיניות</label>
             <textarea id="about" name="about" defaultValue={b.about} className="input" rows={7}
@@ -41,7 +42,8 @@ export default async function Settings({ params, searchParams }: { params: Promi
         </form>
       </section>
 
-      <section className="panel p-5" id="services">
+{b.kind !== "driving" && (
+        <section className="panel p-5" id="services">
         <h2 className="mb-1">שירותים</h2>
         <p className="hint mb-4">מה שלקוחות יכולים לקבוע. משך השירות קובע כמה זמן נחסם ביומן.</p>
         <div className="space-y-2">
@@ -65,6 +67,7 @@ export default async function Settings({ params, searchParams }: { params: Promi
         </form>
       </section>
 
+)}
       <section className="panel p-5">
         <h2 className="mb-1">שעות פעילות</h2>
         <p className="hint mb-4">הבוט מציע תורים רק בשעות האלה. טווח שני באותו יום מאפשר הפסקת צהריים.</p>
@@ -91,6 +94,7 @@ export default async function Settings({ params, searchParams }: { params: Promi
         </form>
       </section>
 
+{b.kind === "driving" ? <DrivingSettings business={b} /> : (
       <section className="panel p-5">
         <h2 className="mb-4">הגדרות תורים ותזכורות</h2>
         <form action={saveBookingSettingsAction.bind(null, id)} className="grid gap-4 sm:grid-cols-2">
@@ -110,6 +114,7 @@ export default async function Settings({ params, searchParams }: { params: Promi
         </form>
       </section>
 
+)}
       <section className="panel p-5" id="whatsapp">
         <h2 className="mb-1">חיבור וואטסאפ</h2>
         {b.phoneNumberId
