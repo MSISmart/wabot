@@ -92,7 +92,7 @@ function staticCommand(text: string, now: DateTime): InstructorCmd | null {
   if (/^(עזרה|פקודות|help|\?)$/.test(t)) return { ...base, command: "help" };
   if ((m = text.trim().match(/^שלח לכולם\s*:\s*([\s\S]+)/))) return { ...base, command: "broadcast", text: m[1].trim() };
   if ((m = text.trim().match(/^שלח ל\s*([^:]+):\s*([\s\S]+)/))) return { ...base, command: "message", student: m[1].trim(), text: m[2].trim() };
-  if ((m = t.match(/^אשר (.+)/))) return { ...base, command: "approve", student: m[1] };
+  if ((m = t.match(/^(?:אשר|תאשר|לאשר)(?: את)? (.+)/))) return { ...base, command: "approve", student: m[1].replace(/\s*(בבקשה|תודה)$/, "") };
   if ((m = t.match(/^(?:דחה|דחי|לדחות) (.+)/))) return { ...base, command: "reject", student: m[1] };
   if (/^(מי חייב|חובות|חייבים|מי לא שילם)/.test(t)) return { ...base, command: "debts" };
   if (/^הכנסות/.test(t)) return { ...base, command: "income" };

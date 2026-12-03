@@ -106,6 +106,7 @@ function question(c: Ctx, s: Student, need: Need): OutMsg {
 }
 
 async function registration(c: Ctx, s: Student, text: string, media: Inbound[], reply?: string) {
+  const justWelcomed = !s.welcomedAt;
   if (!s.welcomedAt) {
     await saveStudent(s, { welcomedAt: new Date() });
     const name = c.contact.name ? ` ${c.contact.name.split(" ")[0]}` : "";
@@ -164,7 +165,8 @@ async function registration(c: Ctx, s: Student, text: string, media: Inbound[], 
       if (r.city && (addr || !s.city)) patch.city = r.city;
       if (r.gear) patch.gear = r.gear;
       if (r.id_number && !patch.idNumberEnc && !problem && r.id_number !== digits) setId(r.id_number);
-      if (r.kind !== "info" && r.reply) aiReply = r.reply;
+      // An answer to a question or a worry is sent; a reply to small talk is not (the next question says enough).
+      if ((r.kind === "question" || r.kind === "refuse") && r.reply) aiReply = r.reply;
     } else {
       // static understanding of the field we asked for
       if (asking === "first_name" || asking === "last_name") {
@@ -189,7 +191,7 @@ async function registration(c: Ctx, s: Student, text: string, media: Inbound[], 
   const left = missing(c, s);
   if (aiReply) await c.text(aiReply);
   if (!left.length) return finishRegistration(c, s);
-  if (!aiReply && left[0] === asking && !Object.keys(patch).length && (text || media.length)) await c.text("לא הצלחתי להבין 🙈");
+  if (!aiReply && !justWelcomed && left[0] === asking && !Object.keys(patch).length && (text || media.length)) await c.text("לא הצלחתי להבין 🙈");
   await setFlow(s, "registering", { asking: left[0] });
   return c.send(question(c, s, left[0]));
 }
