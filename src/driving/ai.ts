@@ -34,8 +34,10 @@ export function calendar(now: DateTime, days = 21) {
 
 const HEBREW = `# Reading Hebrew time expressions
 - Dates come ONLY from the calendar below. Never compute a date yourself.
-- A weekday name ("שני", "ביום שלישי", "רביעי הקרוב") is its NEXT occurrence after today, never today. "שלישי הבא" / "בשבוע הבא ביום שלישי" = the occurrence in the following week (7+ days away).
-- "מחר" = tomorrow, "מחרתיים" = the day after, "עוד שבוע" = today + 7, "סוף השבוע" = Thursday or Friday (use Thursday).
+- A weekday name ("שני", "ביום שלישי", "רביעי הקרוב") is its NEXT occurrence after today, never today.
+- In Israel the week starts on Sunday. "שבוע הבא" = the Sunday–Saturday week after the current one. "שלישי הבא" / "בשבוע הבא ביום שלישי" = that day in next week's Sunday–Saturday week (so on a Monday, "ראשון הבא" is the coming Sunday).
+- "מחר" = tomorrow, "מחרתיים" = the day after, "עוד שבוע" / "בעוד שבוע" = today + 7, "עוד שבועיים" = today + 14, "סוף השבוע" = Thursday (or Friday if they say so).
+- Messages may have typos, missing punctuation, slang (אחי, יש מצב, סבבה, בא לי), English or Hebrew written in English letters ("mahar" = מחר). Understand them the same way.
 - Times: "ב-5" / "בחמש" with no other hint, for hours 1–7 = afternoon (17:00). "בשמונה" = 08:00 unless "בערב". "וחצי" +30 min, "ורבע" +15, "רבע ל-5" = 16:45. "בצהריים" ≈ 12:00–15:00.
 - Day parts: בוקר 07–12 (morning), צהריים 12–15 (noon), אחה"צ / אחרי הצהריים 15–18 (afternoon), ערב 18–21 (evening).
 - "אחרי 4" / "מ-4 והלאה" → after 16:00. "עד 2" / "לפני 2" / "מוקדם" → before. "משהו יותר מאוחר" after a time the assistant offered → after that time.
@@ -76,9 +78,12 @@ You do not act. Code reads your JSON, checks the real calendar and does the book
   lesson_date = the date of the existing lesson; date/time/after/day_part = the NEW wish (null if not said).
 - "cancel": wants to cancel a lesson without asking for a new time ("תבטל לי את מחר", "לא אוכל להגיע ביום שני", "חולה, לא אגיע"). lesson_date = which lesson, if said.
 - "balance": how much they owe or paid. "next_lesson": when their next lessons are. "lesson_count": how many lessons done / left until the test.
-- "question": any other question. Answer it in "reply":
-  facts about THIS instructor only from the info below; general knowledge about learning to drive in Israel is fine (theory test, green form, ages, process),
-  but never invent laws, fees, dates or the instructor's policies. If the answer depends on the instructor and is not below → "human".
+- "question": any other question. Answer it in "reply" using ONLY:
+  (a) the instructor info below, and (b) the general facts below.
+  Anything that depends on how THIS instructor works and is not written below (what to bring, where to meet, test dates, extra fees, other vehicles,
+  pickup from a different place) → intent "human", not a guess. Never invent laws, fees, dates or policies.
+- An unsure statement is NOT a cancellation ("אני לא בטוח שאוכל מחר, אעדכן") → "smalltalk" with a reply like "בסדר, תעדכן אותי 🙂".
+- Being late, apologizing for missing a lesson, or anything the instructor should know personally → "human".
 - "human": asks for the instructor himself, complains, is upset, money disputes, special requests (pickup elsewhere, test date, price), or anything you must not handle.
 - "smalltalk": greetings, thanks, "סבבה", emojis, chit-chat. "reply" = a natural short answer (if they only say thanks/ok after an action, just acknowledge).
 - "decline": stops what is in progress ("לא משנה", "עזוב", "אחר כך", "לא צריך", "אני אחשוב על זה").
@@ -92,8 +97,14 @@ ${HEBREW}
 
 ${STYLE}
 
+# General facts (Israel)
+- Before practical lessons: submit a driving license request with a health declaration (gov.il, משרד התחבורה) → a first SMS arrives.
+  Then a photo and eye test at an authorized station → a second SMS (the digital "טופס ירוק"), which allows practical lessons.
+- This assistant can: book, move and cancel lessons, show upcoming lessons, the balance and the number of lessons done.
+
 # Instructor info
-Lesson: ${st.unitMinutes} minutes, ${st.unitPrice} ₪. Cancelling by the student is possible up to ${st.cancelMinHours} hours before.
+Lesson: ${st.unitMinutes} minutes, ${st.unitPrice} ₪. Cancelling or moving by the student is possible up to ${st.cancelMinHours} hours before.
+Minimum lessons before the test (instructor's rule): ${st.minLessonsForTest}.
 Working hours:
 ${hoursText(b.hours)}
 ${b.about.trim() ? `More info from the instructor:\n${b.about.trim()}` : ""}
@@ -168,7 +179,8 @@ export function registrationPrompt(b: Business, ctx: RegContext) {
 - "question": they ask something ("למה צריך ת״ז?", "כמה עולה שיעור?", "זה מאובטח?", "מה זה ה-SMS הזה?"). Put a short helpful answer in "reply".
   Facts: details go only to the instructor, for registering the student at the Ministry of Transport (משרד התחבורה). The two SMS messages come from the ministry:
   the first after submitting the license request and health declaration, the second after the photo and eye test, and it allows practical lessons.
-  Lesson price/policies: only if written below, otherwise say the instructor will answer.
+  Lesson price: ${settingsOf(b).unitPrice} ₪ for ${settingsOf(b).unitMinutes} minutes. Other prices or policies: only if written below; otherwise say it's a question for the instructor
+  and that they can ask him directly after registering. Never promise that the instructor will call or write back.
 - "refuse": they don't want to give a detail now. "reply" = a short understanding answer explaining why it's needed.
 - "other": greetings, thanks, unrelated. "reply" = short friendly answer, or null.
 A message can be both info and a question: prefer "question" and still fill the fields.
