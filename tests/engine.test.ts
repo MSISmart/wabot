@@ -343,7 +343,7 @@ describe("AI parsing and prompt", () => {
     const db = await getDb();
     const [b] = await db.select().from(schema.businesses).where(eq(schema.businesses.id, bizId));
     const p = buildAiPrompt(b, [], NOW);
-    expect(p).toContain("2026-11-17 = יום שלישי (מחר)");
+    expect(p).toMatch(/2026-11-17 = יום שלישי ← מחר, "שלישי"/);
     expect(p).toContain("2026-11-19 = יום חמישי");
     expect(p).toContain("הרצל 10");
   });

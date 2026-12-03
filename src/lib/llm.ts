@@ -1,6 +1,8 @@
 import { desc, eq } from "drizzle-orm";
+import { DateTime } from "luxon";
 import { getDb, schema } from "@/db";
 import { logEvent } from "@/lib/log";
+import { DAY_NAMES, dayIndex, parseDay } from "@/lib/time";
 
 /**
  * One OpenAI client for every bot. The AI only turns free text into structured JSON (strict schema);
@@ -9,7 +11,8 @@ import { logEvent } from "@/lib/log";
  * Models get retired (gpt-4.1-nano was, and every call failed silently). So the client walks a chain:
  * OPENAI_MODEL first, then current models. A model that answers "not found" is skipped from then on.
  */
-export const MODEL_CHAIN = ["gpt-5.4-mini", "gpt-5.4-nano", "gpt-5-mini", "gpt-5-nano", "gpt-4o-mini"];
+// Chosen by the AI lab (Dec 2026, 137 Hebrew cases): gpt-5.6-luna 136/137 at $0.20/$1.20 per M tokens.
+export const MODEL_CHAIN = ["gpt-5.6-luna", "gpt-6-luna", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5-mini", "gpt-4o-mini"];
 
 const dead = new Set<string>();
 // Reasoning models accept different lowest effort values ("none" on newer, "minimal" on gpt-5); some accept none.
@@ -136,3 +139,38 @@ export const nullableEnum = (values: string[]) => ({ type: ["string", "null"], e
 export const obj = (props: Record<string, Schema>) => ({ type: "object", additionalProperties: false, required: Object.keys(props), properties: props });
 export const isISODate = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
 export const isHHMM = (v: unknown): v is string => typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+
+// ---------- dates ----------
+
+/**
+ * The days ahead, each labelled with the words that point to it, so the model looks dates up instead of
+ * computing them: "ביום שלישי" = the next Tuesday, "שלישי הבא" = Tuesday of next week (the week starts on Sunday).
+ */
+export function hebrewCalendar(now: DateTime, days = 21) {
+  const nextWeekStart = now.startOf("day").plus({ days: 7 - dayIndex(now) }); // next Sunday
+  return Array.from({ length: days }, (_, i) => {
+    const d = now.plus({ days: i });
+    const name = DAY_NAMES[dayIndex(d)];
+    const tags: string[] = [];
+    if (i === 0) tags.push("היום");
+    if (i === 1) tags.push("מחר");
+    if (i === 2) tags.push("מחרתיים");
+    if (i >= 1 && i <= 7) tags.push(`"${name}" / "ביום ${name}"`);
+    const inNextWeek = d >= nextWeekStart && d < nextWeekStart.plus({ days: 7 });
+    if (inNextWeek) tags.push(`"${name} הבא" / "שבוע הבא ביום ${name}"`);
+    return `${d.toISODate()} = יום ${name}${tags.length ? ` ← ${tags.join(", ")}` : ""}`;
+  }).join("\n");
+}
+
+const BARE_WEEKDAY = new RegExp(`(^|\\s|ב|ל)(יום\\s+)?(${DAY_NAMES.join("|")})($|\\s|[,.!?])`);
+/**
+ * Safety net: when the text names a plain weekday ("ביום שלישי", no "הבא"/"בעוד"/a date) and the model picked
+ * a different occurrence of that same weekday, the next occurrence wins. A different weekday is left alone.
+ */
+export function fixWeekday(aiDate: string | null, text: string, now: DateTime): string | null {
+  if (!aiDate || !BARE_WEEKDAY.test(text) || /הבא|הבאה|בעוד|עוד שבוע|שבועיים|\d{1,2}[./-]\d{1,2}|מחר|היום/.test(text)) return aiDate;
+  const plain = parseDay(text, now);
+  if (!plain || plain === aiDate) return aiDate;
+  const a = DateTime.fromISO(aiDate, { zone: now.zone }), p = DateTime.fromISO(plain, { zone: now.zone });
+  return a.isValid && dayIndex(a) === dayIndex(p) ? plain : aiDate;
+}

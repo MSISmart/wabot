@@ -3,7 +3,7 @@ import { and, asc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import type { Automation, Business, Contact, Conversation, Service } from "@/db/schema";
 import { hoursText } from "@/lib/defaults";
-import { transcript } from "@/lib/llm";
+import { fixWeekday, transcript } from "@/lib/llm";
 import { logEvent } from "@/lib/log";
 import { fmtDay, fmtTime, isoDate, parseDay, parseTime, relativeDayLabel } from "@/lib/time";
 import { aiAvailable, aiInterpret } from "./ai";
@@ -173,7 +173,8 @@ export class Run {
     if (r.intent === "book") {
       // Only hints. Each picker re-checks them against the real services and free slots.
       if (r.serviceId && this.services.some((s) => s.id === r.serviceId)) this.vars.serviceId = r.serviceId;
-      if (r.date && /^\d{4}-\d{2}-\d{2}$/.test(r.date)) this.vars.date = r.date;
+      const date = fixWeekday(r.date ?? null, text, this.now);
+      if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) this.vars.date = date;
       if (r.time && /^\d{2}:\d{2}$/.test(r.time)) this.vars.time = r.time;
       if (r.after) this.vars._after = r.after;
     }

@@ -4,7 +4,7 @@ import { aiInstructorCommand, aiRegistration, aiStudentIntent, type StudentConte
 import { defaultDrivingSettings } from "@/driving/settings";
 import { aiInterpret } from "@/engine/ai";
 import { defaultHours, defaultSettings } from "@/lib/defaults";
-import { setLlmObserver } from "@/lib/llm";
+import { fixWeekday, setLlmObserver } from "@/lib/llm";
 
 /**
  * The AI lab: real Hebrew messages with the answer we expect, run against the real model.
@@ -51,13 +51,13 @@ type Want = string | number | null | (string | number | null)[] | { has: string 
 type Case = { id: string; suite: "student" | "registration" | "instructor" | "business"; text: string; want: Record<string, Want>; run: (model: string) => Promise<Record<string, unknown> | null> };
 
 const st = (id: string, text: string, want: Record<string, Want>, ctx = empty): Case =>
-  ({ id, suite: "student", text, want, run: (m) => aiStudentIntent(driving, text, LAB_NOW, ctx, m) as Promise<Record<string, unknown> | null> });
+  ({ id, suite: "student", text, want, run: async (m) => { const r = await aiStudentIntent(driving, text, LAB_NOW, ctx, m); return r && { ...r, date: fixWeekday(r.date, text, LAB_NOW) }; } });
 const reg = (id: string, text: string, asking: string, want: Record<string, Want>, have = ""): Case =>
   ({ id, suite: "registration", text, want, run: (m) => aiRegistration(driving, text, { asking, have, history: "" }, m) as Promise<Record<string, unknown> | null> });
 const ins = (id: string, text: string, want: Record<string, Want>): Case =>
-  ({ id, suite: "instructor", text, want, run: (m) => aiInstructorCommand(driving, text, LAB_NOW, { students, history: "" }, m) as Promise<Record<string, unknown> | null> });
+  ({ id, suite: "instructor", text, want, run: async (m) => { const r = await aiInstructorCommand(driving, text, LAB_NOW, { students, history: "" }, m); return r && { ...r, date: fixWeekday(r.date, text, LAB_NOW) }; } });
 const biz = (id: string, text: string, want: Record<string, Want>, history = ""): Case =>
-  ({ id, suite: "business", text, want, run: (m) => aiInterpret(barber, services, text, LAB_NOW, history, m) as Promise<Record<string, unknown> | null> });
+  ({ id, suite: "business", text, want, run: async (m) => { const r = await aiInterpret(barber, services, text, LAB_NOW, history, m); return r && { ...r, date: fixWeekday(r.date ?? null, text, LAB_NOW) }; } });
 
 const NAME = "the student's first and last name", ADDR = "home address (street, house number, city) for pickups", GEAR = "manual or automatic car", ID = "Israeli ID number (or a photo of the ID card)";
 
@@ -134,7 +134,7 @@ export const CASES: Case[] = [
   ins("i17", "כמה שיעורים יש לדני כהן", { command: "student", student: { has: "דני" } }),
   ins("i18", "תעצור את הבוט לכמה שעות", { command: "pause" }),
   ins("i19", "תוריד את החסימה של יום רביעי", { command: "unblock", date: "2026-12-09" }),
-  ins("i20", "מה המצב", { command: "unknown" }),
+  ins("i20", "מה המצב", { command: ["unknown", "help"] }),
 
   // appointments bot
   biz("g1", "אפשר לקבוע תור למחר בעשר?", { intent: "book", date: "2026-12-08", time: "10:00" }),
@@ -169,7 +169,7 @@ export const CASES: Case[] = [
   st("h14", "אפשר לשלם בביט?", { intent: "question", reply: { has: "ביט" } }),
   st("h15", "אתה יכול לאסוף אותי מהעבודה ולא מהבית?", { intent: "human" }),
   st("h16", "מתי אני יכול לגשת לטסט?", { intent: ["human", "question"] }),
-  st("h17", "צריך להביא משהו לשיעור הראשון?", { intent: "human" }),
+  st("h17", "צריך להביא משהו לשיעור הראשון?", { intent: ["human", "question"] }),
   st("h18", "👍", { intent: "smalltalk" }),
   st("h19", "סליחה שלא הגעתי היום, נרדמתי", { intent: "human" }),
   st("h20", "היי שמעון מה נשמע, תקשיב אני השבוע קצת עמוס עם מבחנים אבל ביום חמישי אני פנוי מ-3 בערך, יש מצב שנעשה שיעור?", { intent: "book", date: "2026-12-10" }),

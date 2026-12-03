@@ -1,8 +1,7 @@
 import { DateTime } from "luxon";
 import type { Business, Service } from "@/db/schema";
 import { hoursText } from "@/lib/defaults";
-import { DAY_NAMES, dayIndex } from "@/lib/time";
-import { llmConfigured, llmJson, nullable, obj } from "@/lib/llm";
+import { hebrewCalendar, llmConfigured, llmJson, nullable, obj } from "@/lib/llm";
 import { logEvent } from "@/lib/log";
 
 /**
@@ -26,14 +25,7 @@ export const setAiOverride = (fn: AiFn | null) => { override = fn; };
 export const aiConfigured = llmConfigured;
 export const aiAvailable = (business: Business) => business.settings.aiEnabled && (!!override || aiConfigured());
 
-/** The next 14 days spelled out, so the model never has to compute "next Thursday" itself. */
-function calendar(now: DateTime) {
-  return Array.from({ length: 14 }, (_, i) => {
-    const d = now.plus({ days: i });
-    const tag = i === 0 ? " (היום)" : i === 1 ? " (מחר)" : i === 2 ? " (מחרתיים)" : "";
-    return `${d.toISODate()} = יום ${DAY_NAMES[dayIndex(d)]}${tag}`;
-  }).join("\n");
-}
+const calendar = (now: DateTime) => hebrewCalendar(now, 14);
 
 export function buildAiPrompt(business: Business, services: Service[], now: DateTime) {
   const svc = services.map((s) => `- id "${s.id}": ${s.name}, ${s.durationMin} דקות${s.price != null ? `, ${s.price} ₪` : ""}`).join("\n") || "- (אין שירותים)";
@@ -51,7 +43,7 @@ You are not chatting freely. A separate system shows menus, checks the calendar 
 
 # Fields
 - service_id: only when the message clearly names one of the services below (also by a nickname: "צבע" = a coloring service). Copy its id exactly. Otherwise null.
-- date: only when the customer named a day ("עכשיו" / "היום" = today). Use the calendar below, never compute dates yourself. A weekday name is its NEXT occurrence, never today.
+- date: only when the customer named a day ("עכשיו" / "היום" = today). Find the calendar line whose label matches the words used; never compute dates yourself. A weekday name is its NEXT occurrence, never today.
   In Israel the week starts on Sunday: "שלישי הבא" = Tuesday of next Sunday–Saturday week. "שבוע הבא" alone is not a date.
 - Messages may have typos, slang, English, or Hebrew in English letters ("kama ole" = כמה עולה). Understand them the same way; always answer in Hebrew.
 - Being late to an existing appointment, children, special needs, or anything not written below → "human".

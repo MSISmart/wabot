@@ -1,9 +1,8 @@
 import type { DateTime } from "luxon";
 import type { Business } from "@/db/schema";
 import { hoursText } from "@/lib/defaults";
-import { isHHMM, isISODate, llmConfigured, llmJson, nullable, nullableEnum, obj, type Schema } from "@/lib/llm";
+import { hebrewCalendar, isHHMM, isISODate, llmConfigured, llmJson, nullable, nullableEnum, obj, type Schema } from "@/lib/llm";
 import { logEvent } from "@/lib/log";
-import { DAY_NAMES, dayIndex } from "@/lib/time";
 import { settingsOf } from "./core";
 
 export { isHHMM, isISODate };
@@ -25,15 +24,10 @@ async function callJson(b: Business, kind: string, system: string, user: string,
   return r?.data ?? null;
 }
 
-export function calendar(now: DateTime, days = 21) {
-  return Array.from({ length: days }, (_, i) => {
-    const d = now.plus({ days: i });
-    return `${d.toISODate()} = יום ${DAY_NAMES[dayIndex(d)]}${i === 0 ? " (היום)" : i === 1 ? " (מחר)" : i === 2 ? " (מחרתיים)" : ""}`;
-  }).join("\n");
-}
+export const calendar = (now: DateTime, days = 21) => hebrewCalendar(now, days);
 
 const HEBREW = `# Reading Hebrew time expressions
-- Dates come ONLY from the calendar below. Never compute a date yourself.
+- Dates come ONLY from the calendar below: find the line whose label matches the words used. Never compute a date yourself.
 - A weekday name ("שני", "ביום שלישי", "רביעי הקרוב") is its NEXT occurrence after today, never today.
 - In Israel the week starts on Sunday. "שבוע הבא" = the Sunday–Saturday week after the current one. "שלישי הבא" / "בשבוע הבא ביום שלישי" = that day in next week's Sunday–Saturday week (so on a Monday, "ראשון הבא" is the coming Sunday).
 - "מחר" = tomorrow, "מחרתיים" = the day after, "עוד שבוע" / "בעוד שבוע" = today + 7, "עוד שבועיים" = today + 14, "סוף השבוע" = Thursday (or Friday if they say so).
@@ -83,7 +77,7 @@ You do not act. Code reads your JSON, checks the real calendar and does the book
   Anything that depends on how THIS instructor works and is not written below (what to bring, where to meet, test dates, extra fees, other vehicles,
   pickup from a different place) → intent "human", not a guess. Never invent laws, fees, dates or policies.
 - An unsure statement is NOT a cancellation ("אני לא בטוח שאוכל מחר, אעדכן") → "smalltalk" with a reply like "בסדר, תעדכן אותי 🙂".
-- Being late, apologizing for missing a lesson, or anything the instructor should know personally → "human".
+- Being late, apologizing for missing a lesson, asking to stop getting messages, or anything the instructor should know personally → "human".
 - "human": asks for the instructor himself, complains, is upset, money disputes, special requests (pickup elsewhere, test date, price), or anything you must not handle.
 - "smalltalk": greetings, thanks, "סבבה", emojis, chit-chat. "reply" = a natural short answer (if they only say thanks/ok after an action, just acknowledge).
 - "decline": stops what is in progress ("לא משנה", "עזוב", "אחר כך", "לא צריך", "אני אחשוב על זה").
@@ -228,7 +222,8 @@ Code checks everything and asks him to confirm before changing data, so extract 
 # Commands
 - approve / reject: a new student's registration (reject: text = the reason).
 - schedule: show lessons. date = the day (null = today). For "השבוע" / "מה יש לי השבוע" put text = "week".
-- block: block a time range on a date (time → time_to). dayoff: block a whole date. unblock: remove blocks on a date.
+- block: block part of a date. time = from, time_to = until. "מחר אני מתחיל רק ב-10" → block, time null, time_to 10:00 (from the start of the day).
+  "ביום רביעי אני מסיים ב-3" → block, time 15:00, time_to null (until the end of the day). dayoff: block a whole date. unblock: remove blocks on a date.
 - book: set a lesson for a student at date/time (units for long lessons).
 - cancel: cancel a student's lesson (date if said). no_show: student didn't show up.
 - payment: he received money from a student. amount in ₪, method (ביט / פייבוקס / מזומן / העברה / אשראי / צ׳ק) or null.

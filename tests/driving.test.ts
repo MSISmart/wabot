@@ -5,6 +5,7 @@ import { getDb, schema } from "@/db";
 import { processInbound } from "@/engine/engine";
 import type { OutMsg } from "@/engine/types";
 import { setDrivingAiFake } from "@/driving/ai";
+import { fixWeekday, hebrewCalendar } from "@/lib/llm";
 import { balanceOf, bookLesson, decryptId, freeSlots, hoursFor, normPhone, validIsraeliId } from "@/driving/core";
 import { runDrivingJobs } from "@/driving/jobs";
 import { matchByName, parseDate } from "@/driving/parse";
@@ -86,6 +87,22 @@ beforeEach(() => setDrivingAiFake(null));
 
 // =====================================================================================
 describe("rules from past bugs", () => {
+  it("weekday words: 'שלישי' is the next Tuesday, 'שלישי הבא' is next week's (the week starts on Sunday)", () => {
+    const mon = DateTime.fromISO("2026-12-07T10:00", { zone: TZ });
+    const cal = hebrewCalendar(mon).split("\n");
+    expect(cal.find((l) => l.startsWith("2026-12-08"))).toContain('"ביום שלישי"');
+    expect(cal.find((l) => l.startsWith("2026-12-15"))).toContain('"שלישי הבא"');
+    expect(cal.find((l) => l.startsWith("2026-12-13"))).toContain('"ראשון הבא"');
+    const sat = DateTime.fromISO("2026-12-12T10:00", { zone: TZ });
+    const tue = hebrewCalendar(sat).split("\n").find((l) => l.startsWith("2026-12-15"))!;
+    expect(tue).toContain('"ביום שלישי"');
+    expect(tue).toContain('"שלישי הבא"');
+    // the safety net corrects only a different occurrence of the same weekday
+    expect(fixWeekday("2026-12-15", "תקבע לי ליום שלישי ב 5 וחצי", mon)).toBe("2026-12-08");
+    expect(fixWeekday("2026-12-15", "שלישי הבא ב-5", mon)).toBe("2026-12-15");
+    expect(fixWeekday("2026-12-13", "במקום חמישי אפשר ראשון ב-10?", mon)).toBe("2026-12-13");
+    expect(fixWeekday("2026-12-20", "בעוד שבועיים ביום ראשון", mon)).toBe("2026-12-20");
+  });
   it("phones are normalized", () => {
     expect(normPhone("050-123 4567")).toBe("972501234567");
     expect(normPhone("+972 50 123 4567")).toBe("972501234567");
@@ -484,6 +501,106 @@ describe("instructor commands", () => {
     setDrivingAiFake((kind) => kind === "instructor_command" ? { command: "payment", student: "שירה", amount: 250, method: "מזומן", date: null, time: null, time_to: null, units: null, text: null } : null);
     m = await ins("שירה הביאה לי מאתיים חמישים במזומן");
     expect(m.text).toContain("250");
+  });
+});
+
+// =====================================================================================
+describe("free language through the AI (fake model)", () => {
+  const mustBook = async (wa: string, dateISO: string, time: string) => {
+    const r = await bookLesson(await biz(), { student: await student(wa), dateISO, time, units: 100, source: "bot", now: NOW });
+    if (!r.ok) throw new Error(`test setup: ${dateISO} ${time} ${r.reason}`);
+  };
+  const si = (x: Record<string, unknown>) => (kind: string) => kind === "student_intent"
+    ? { intent: "other", date: null, time: null, after: null, before: null, day_part: null, units: null, lesson_date: null, reply: null, ...x } : null;
+
+  it("moving a lesson to a new day and time is one step, atomic, and the instructor hears about it", async () => {
+    const wa = await activeStudent("מיכל", "גבאי");
+    await mustBook(wa, D(8), "18:40");
+    setDrivingAiFake(si({ intent: "reschedule", lesson_date: D(8), date: D(9), time: "18:20" }));
+    const m = await say(wa, "אפשר להזיז את השיעור של מחר לרביעי ב-11?");
+    expect(m.text).toContain("הזזתי");
+    const ls = await lessonsOf(wa);
+    expect(ls.map((l) => l.status)).toEqual(["cancelled", "booked"]);
+    expect(DateTime.fromJSDate(ls[1].startAt, { zone: TZ }).toFormat("yyyy-MM-dd HH:mm")).toBe(`${D(9)} 18:20`);
+    expect((await instructorOut()).at(-1)!.text).toContain("הוזז");
+  });
+
+  it("moving without a time offers that day's free times, and the lesson's own time counts as free", async () => {
+    const wa = await activeStudent("עדי", "פרץ");
+    await mustBook(wa, D(10), "18:00");
+    setDrivingAiFake(si({ intent: "reschedule", lesson_date: D(10), date: D(10) }));
+    const m = await say(wa, "אפשר להזיז את השיעור של חמישי לשעה אחרת באותו יום?");
+    expect(m.type).toBe("list");
+    expect(m.text).toContain("יוזז");
+    expect(ids(m).length).toBeGreaterThan(1);
+    setDrivingAiFake(null);
+    const done = await tap(wa, `slot:${D(10)}:18:20`);
+    expect(done.text).toContain("הזזתי");
+    expect((await lessonsOf(wa)).filter((l) => l.status === "booked")).toHaveLength(1);
+  });
+
+  it("'never mind' ends what was in progress, small talk gets a natural answer", async () => {
+    const wa = await activeStudent("נועה", "רז");
+    setDrivingAiFake(si({ intent: "availability" }));
+    await say(wa, "מתי אתה פנוי?");
+    expect((await student(wa)).flow?.flow).toBe("booking");
+    setDrivingAiFake(si({ intent: "decline", reply: "אין בעיה, כשתרצי רק תכתבי 🙂" }));
+    let m = await say(wa, "עזוב לא משנה");
+    expect(m.text).toContain("כשתרצי");
+    expect((await student(wa)).flow).toBeNull();
+    setDrivingAiFake(si({ intent: "smalltalk", reply: "היי נועה! הכל טוב 🙂 איך אפשר לעזור?" }));
+    m = await say(wa, "היי מה קורה");
+    expect(m.text).toContain("איך אפשר לעזור");
+  });
+
+  it("cancelling 'tomorrow's lesson' goes straight to that lesson when there are several", async () => {
+    const wa = await activeStudent("רון", "שגיא");
+    await mustBook(wa, D(8), "19:20");
+    await mustBook(wa, D(10), "19:20");
+    setDrivingAiFake(si({ intent: "cancel", lesson_date: D(10) }));
+    const m = await say(wa, "תבטל לי את חמישי");
+    expect(m.type).toBe("buttons");
+    const target = (await lessonsOf(wa))[1];
+    expect(ids(m)).toContain(`cancel:${target.id}`);
+  });
+
+  it("a question in the middle of registration is answered, then the same detail is asked again", async () => {
+    const w = phone();
+    await say(w, "היי");
+    await say(w, "גל ברק");
+    await say(w, "הרצל 5 חולון");
+    await tap(w, "gear:auto");
+    setDrivingAiFake((kind) => kind === "registration"
+      ? { first_name: null, last_name: null, street: null, house_number: null, city: null, gear: null, id_number: null, kind: "question", reply: "ת״ז נדרשת רק לרישום במשרד התחבורה." } : null);
+    const all = await send(w, { kind: "text", text: "למה צריך ת״ז?" });
+    expect(all.at(-2)!.text).toContain("משרד התחבורה");
+    expect(all.at(-1)!.text).toContain("תעודת הזהות");
+  });
+
+  it("a malformed AI answer falls back to the rules", async () => {
+    const wa = await activeStudent("שקד", "לב");
+    setDrivingAiFake(() => ({ intent: "fly_to_the_moon" }));
+    const m = await say(wa, "כמה אני חייב?");
+    expect(m.text).toMatch(/חוב|יתרה/);
+  });
+
+  it("an instructor command understood by the AI is confirmed before anything changes", async () => {
+    const wa = await activeStudent("ליה", "מור");
+    const s = await student(wa);
+    const db = await getDb();
+    const paid = async () => (await db.select().from(schema.payments).where(eq(schema.payments.studentId, s.id))).length;
+    setDrivingAiFake((kind) => kind === "instructor_command" ? { command: "payment", student: "ליה מור", amount: 300, method: "ביט", date: null, time: null, time_to: null, units: null, text: null, reply: null } : null);
+    let m = await ins("ליה העבירה לי שלוש מאות בביט");
+    expect(m.text).toContain("הבנתי נכון");
+    expect(await paid()).toBe(0);
+    m = await ins("לא");
+    expect(m.text).toContain("לא עשיתי כלום");
+    expect(await paid()).toBe(0);
+    await ins("ליה העבירה לי שלוש מאות בביט");
+    setDrivingAiFake(null);
+    m = await ins("כן");
+    expect(m.text).toContain("נרשם");
+    expect(await paid()).toBe(1);
   });
 });
 

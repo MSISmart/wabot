@@ -3,7 +3,7 @@ import { and, eq, gte, inArray, lt } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import type { Business, Contact, Lesson, Student } from "@/db/schema";
 import type { Inbound } from "@/engine/types";
-import { transcript } from "@/lib/llm";
+import { fixWeekday, transcript } from "@/lib/llm";
 import { logEvent } from "@/lib/log";
 import { parseTime } from "@/lib/time";
 import { aiInstructorCommand, isHHMM, isISODate, type InstructorCmd } from "./ai";
@@ -38,7 +38,13 @@ function describe(c: Ctx, cmd: InstructorCmd, s?: Student): string | null {
   switch (cmd.command) {
     case "approve": return `לאשר את ${name}?`;
     case "reject": return `לדחות את ${name}${cmd.text ? ` (סיבה: ${cmd.text})` : ""}?`;
-    case "block": return isHHMM(cmd.time) && isHHMM(cmd.time_to) ? `לחסום ${day(cmd.date) || "היום"} ${cmd.time}–${cmd.time_to}?` : `לחסום את כל ${day(cmd.date) || "היום"}?`;
+    case "block": {
+      const d = day(cmd.date) || "היום";
+      if (isHHMM(cmd.time) && isHHMM(cmd.time_to)) return `לחסום ${d} ${cmd.time}–${cmd.time_to}?`;
+      if (isHHMM(cmd.time_to)) return `לחסום ${d} מתחילת היום עד ${cmd.time_to}?`;
+      if (isHHMM(cmd.time)) return `לחסום ${d} מ-${cmd.time} עד סוף היום?`;
+      return `לחסום את כל ${d}?`;
+    }
     case "dayoff": return `לחסום את כל ${day(cmd.date) || "היום"} (יום חופש)?`;
     case "unblock": return `להסיר את החסימות ב${day(cmd.date) || "היום"}?`;
     case "book": return isISODate(cmd.date) && isHHMM(cmd.time) ? `לקבוע ל${name} שיעור ב${day(cmd.date)} בשעה ${cmd.time}${cmd.units && cmd.units !== 100 ? ` (${cmd.units / 100} יחידות)` : ""}?` : null;
@@ -151,6 +157,7 @@ export async function handleInstructor(c: Ctx, inbs: Inbound[]) {
     const history = await transcript(c.conv.id, { in: "מורה", out: "עוזר" }, 6);
     cmd = await aiInstructorCommand(c.b, text, c.now, { students: people.map(fullName).filter(Boolean), history });
     fromAI = !!cmd;
+    if (cmd) cmd.date = fixWeekday(cmd.date, text, c.now);
     if (cmd) await logEvent(c.b.id, "info", "ai_understood", `AI הבין פקודה: ${cmd.command}${cmd.student ? ` (${cmd.student})` : ""}${cmd.amount ? ` ${cmd.amount}` : ""}`, { text: text.slice(0, 200) });
   }
   if (!cmd || cmd.command === "unknown") return c.text(cmd?.reply ? `${cmd.reply}\n\n(אפשר לכתוב "עזרה" לרשימת הדברים שאני יודע לעשות)` : `לא הבנתי את הפקודה 🤔\n\n${HELP}`);

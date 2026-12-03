@@ -6,7 +6,7 @@ import { deliver } from "@/engine/deliver";
 import type { Inbound, OutMsg } from "@/engine/types";
 import { logEvent } from "@/lib/log";
 import { parseTime } from "@/lib/time";
-import { transcript } from "@/lib/llm";
+import { fixWeekday, transcript } from "@/lib/llm";
 import { aiRegistration, aiStudentIntent, drivingAiOn, type RegFields, type StudentContext, type StudentIntent } from "./ai";
 import {
   balanceOf, bookLesson, encryptId, fullName, lessonsTowardTest, nowIn, openDays, settingsOf, slotsOn, studentRuleCheck,
@@ -314,6 +314,7 @@ async function active(c: Ctx, s: Student, text: string, reply?: string) {
 
 async function act(c: Ctx, s: Student, ai: StudentIntent, text: string): Promise<unknown> {
   const t = norm(text);
+  ai = { ...ai, date: fixWeekday(ai.date, text, c.now) };
   const fd = (s.flow?.flow === "booking" ? s.flow.data : {}) as BookData;
   switch (ai.intent) {
     case "book": case "availability": {
