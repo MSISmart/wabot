@@ -6,7 +6,7 @@ export const defaultHours: Hours = {
   "3": [["09:00", "17:00"]], "4": [["09:00", "17:00"]], "5": [["09:00", "13:00"]], "6": [],
 };
 export const defaultSettings: BizSettings = {
-  slotMinutes: 30, leadMinutes: 60, maxDaysAhead: 14, reminderHours: 24, aiEnabled: false,
+  slotMinutes: 30, leadMinutes: 60, maxDaysAhead: 14, reminderHours: 24, aiEnabled: true,
 };
 
 export function hoursText(hours: Hours) {

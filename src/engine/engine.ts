@@ -15,6 +15,8 @@ import type { ConvState, Inbound, OutMsg, Step, StepType } from "./types";
 const SESSION_MS = 2 * 3600_000;
 const RESET_WORDS = ["תפריט", "התחל", "התחלה", "menu", "start", "0"];
 const HUMAN_RE = /נציג|בן אדם|אנושי/;
+const NOT_AN_ANSWER = /^(תודה( רבה)?|תנקס|סבבה|אוקי|אוקיי|בסדר|מעולה|יופי|אחלה|היי|הי|שלום|אהלן|בוקר טוב|ערב טוב|לילה טוב|👍|🙏|❤️|😊|🙂|👌)[\s!.]*$/;
+const QUESTION_START = /^(מה|איפה|כמה|מתי|למה|האם|איך|יש לכם|אתם)\s/;
 const norm = (s: string) => s.trim().toLowerCase().replace(/[!?.,"'״׳]/g, "");
 
 type EnterResult = { wait: true } | { next?: string };
@@ -154,9 +156,9 @@ export class Run {
     if (!r) return false;
     if (r.intent === "human") { await this.handoff("העברתי את השיחה לנציג, נחזור אליך בהקדם 🙏"); return true; }
     if (r.intent === "smalltalk" && r.answer) {
-      // a friendly word back; at the start of a conversation the menu follows, mid-flow the open question stays open
+      // a friendly word back, then the open question again (or the menu, at the start of a conversation)
       await this.text(r.answer);
-      if (opening) await this.runFrom(this.automation.definition.start);
+      await this.runFrom(opening || !this.state.awaiting ? this.automation.definition.start : this.state.stepId);
       return true;
     }
     if (r.intent === "question" && r.answer) {
@@ -362,7 +364,9 @@ export class Run {
       case "ask": {
         const v = inb.text.trim();
         if (inb.kind !== "text" || !v) return { retry: true, hint: "אשמח לתשובה בהודעת טקסט 🙂" };
-        if (step.validate === "name" && (v.length < 2 || v.length > 40 || /\d{3,}/.test(v))) return { retry: true, hint: "לא הצלחתי לקלוט את השם." };
+        // "תודה!", "היי", "👍" is never the answer to a question, and a question back is not a name or a phone number
+        if (NOT_AN_ANSWER.test(v) || (step.validate && (/\?\s*$/.test(v) || QUESTION_START.test(v)))) return { retry: true, hint: step.validate === "name" ? "רק כדי לסיים: על איזה שם לרשום? 🙂" : undefined };
+        if (step.validate === "name" && (v.length < 2 || v.length > 40 || /\d{3,}/.test(v) || v.split(/\s+/).length > 4)) return { retry: true, hint: "לא הצלחתי לקלוט את השם." };
         if (step.validate === "phone" && !/^[\d\s+-]{9,16}$/.test(v)) return { retry: true, hint: "זה לא נראה כמו מספר טלפון." };
         this.vars[step.saveAs] = v.slice(0, 500);
         if (step.saveAs === "name") {

@@ -288,8 +288,16 @@ describe("other templates and AI", () => {
     let m = await say(w1, "אפשר תספורת ביום ראשון ב-11?");
     expect(m.type).toBe("text");
     expect(m.text).toContain("על איזה שם");
+    // "thanks" is not a name: the bot answers it and asks again
+    setAiOverride(async () => ({ intent: "smalltalk", answer: "בשמחה! 🙂" }));
+    m = await say(w1, "תודה רבה!");
+    const tail = (await outbox(w1)).out.slice(-2);
+    expect(tail[0].text).toBe("בשמחה! 🙂");
+    expect(tail[1].text).toContain("על איזה שם");
+    setAiOverride(async () => ({ intent: "book", serviceId: svc.id, date: "2026-11-22", time: "11:00" }));
     m = await say(w1, "גיל");
     expect(m.text).toContain("11:00");
+    expect(m.text).toContain("גיל");
 
     // 2) the model "hallucinates" Saturday 03:00: engine refuses and offers real days
     setAiOverride(async () => ({ intent: "book", serviceId: svc.id, date: "2026-11-21", time: "03:00" }));
