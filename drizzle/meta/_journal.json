@@ -22,6 +22,13 @@
       "when": 1795890704400,
       "tag": "0002_driving_school",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796329046312,
+      "tag": "0003_fast_moondragon",
+      "breakpoints": true
     }
   ]
 }

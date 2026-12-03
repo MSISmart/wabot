@@ -7,7 +7,7 @@ import { addLessonAction, addPaymentAction, decideStudentAction, deletePaymentAc
 import { Flash, PageHead } from "@/components/flash";
 import { Submit } from "@/components/ui";
 import { balanceOf, decryptId, fullName, lessonCost, lessonsTowardTest, settingsOf } from "@/driving/core";
-import { DOC_HE, KIND_HE, LESSON_HE, STATUS_HE, nis, unitsHe } from "@/driving/view";
+import { DOC_HE, KIND_HE, LESSON_HE, STATUS_HE, nis, unitsHe, phoneHe } from "@/driving/view";
 import { requireBusiness } from "@/lib/auth";
 
 export default async function StudentPage({ params, searchParams }: { params: Promise<{ id: string; sid: string }>; searchParams: Promise<{ ok?: string; error?: string; showId?: string }> }) {
@@ -31,7 +31,7 @@ export default async function StudentPage({ params, searchParams }: { params: Pr
   return (
     <div className="max-w-4xl">
       <Link href={`/b/${id}/students`} className="mb-3 inline-block text-sm text-bottle hover:underline">→ כל התלמידים</Link>
-      <PageHead title={fullName(s) || s.phone} sub={`${s.phone} · ${STATUS_HE[s.status][0]}`}>
+      <PageHead title={fullName(s) || phoneHe(s.phone)} sub={`${phoneHe(s.phone)} · ${STATUS_HE[s.status][0]}`}>
         <a href={`/b/${id}/inbox`} className="btn btn-quiet btn-sm">לשיחות</a>
       </PageHead>
       <Flash sp={sp} />

@@ -50,6 +50,8 @@ export async function alertInstructor(b: Business, out: OutMsg | string) {
   }
   const wa = instructorWaId(b);
   if (!wa) return false;
+  // Simulator pictures live only on this server; WhatsApp can't fetch them.
+  if (msg.type === "image" && msg.link.startsWith("sim:")) return false;
   const st = settingsOf(b);
   return sendProactive(b, wa, msg, { name: st.templates.instructorAlert, params: [msg.text] });
 }

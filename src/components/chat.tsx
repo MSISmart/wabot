@@ -4,8 +4,23 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 type Msg = {
   id: string; direction: "in" | "out"; kind: string; body: string; status: string; sentBy: string; error: string | null; at: string;
-  payload: null | { type?: string; buttons?: { id: string; title: string }[]; rows?: { id: string; title: string; description?: string }[]; button?: string };
+  payload: null | { type?: string; buttons?: { id: string; title: string }[]; rows?: { id: string; title: string; description?: string }[]; button?: string; link?: string; caption?: string; mediaUrl?: string };
 };
+
+/** Shrinks a picture in the browser so a phone photo uploads fast (max 1280px, JPEG). */
+async function shrink(file: File): Promise<string> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((ok, fail) => { const i = new Image(); i.onload = () => ok(i); i.onerror = fail; i.src = url; });
+    const k = Math.min(1, 1280 / Math.max(img.width, img.height));
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+    c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
+    let q = 0.82, out = c.toDataURL("image/jpeg", q);
+    while (out.length > 1_400_000 && q > 0.4) { q -= 0.15; out = c.toDataURL("image/jpeg", q); }
+    return out;
+  } finally { URL.revokeObjectURL(url); }
+}
 
 const time = (iso: string) => new Date(iso).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" });
 
@@ -14,7 +29,11 @@ const time = (iso: string) => new Date(iso).toLocaleTimeString("he-IL", { hour: 
  *  - "sim": the user plays the customer against the real engine. Buttons are tappable.
  *  - "inbox": the user reads a real conversation and answers as the business.
  */
-export function Chat({ businessId, conversationId: initial, mode, as = "student", placeholder }: { businessId: string; conversationId: string | null; mode: "sim" | "inbox"; as?: "student" | "instructor"; placeholder?: string }) {
+export function Chat({ businessId, conversationId: initial, mode, as = "student", placeholder, images = false, resetLabel = "שיחה חדשה" }: {
+  businessId: string; conversationId: string | null; mode: "sim" | "inbox"; as?: "student" | "instructor"; placeholder?: string;
+  /** Simulator only: lets the user send pictures (ID, SMS screenshots). */
+  images?: boolean; resetLabel?: string;
+}) {
   const [cid, setCid] = useState(initial);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [text, setText] = useState("");
@@ -22,6 +41,7 @@ export function Chat({ businessId, conversationId: initial, mode, as = "student"
   const [err, setErr] = useState("");
   const [openList, setOpenList] = useState<string | null>(null);
   const end = useRef<HTMLDivElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const count = useRef(0);
 
   const load = useCallback(async (id: string | null) => {
@@ -49,12 +69,23 @@ export function Chat({ businessId, conversationId: initial, mode, as = "student"
     if (msgs.length !== count.current) { count.current = msgs.length; end.current?.scrollIntoView({ block: "end" }); }
   }, [msgs]);
 
-  async function send(body: { text?: string; replyId?: string; reset?: boolean }) {
+  async function sendImage(file: File | undefined) {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) { setErr("אפשר לשלוח כאן רק תמונות"); return; }
+    let image: string;
+    try { image = await shrink(file); } catch { setErr("לא הצלחתי לקרוא את התמונה"); return; }
+    const caption = text.trim();
+    setText("");
+    await send({ image, text: caption });
+  }
+
+  async function send(body: { text?: string; replyId?: string; reset?: boolean; image?: string }) {
     if (busy) return;
     setBusy(true); setErr("");
     try {
       if (mode === "sim") {
         const r = await fetch(`/api/b/${businessId}/simulate`, { method: "POST", body: JSON.stringify({ ...body, as }) });
+        if (r.status === 413) throw new Error("התמונה גדולה מדי");
         if (!r.ok) throw new Error();
         const j = await r.json();
         setCid(j.conversationId);
@@ -65,13 +96,15 @@ export function Chat({ businessId, conversationId: initial, mode, as = "student"
         if (!j.ok) setErr(j.error ?? "השליחה נכשלה");
         await load(cid);
       }
-    } catch { setErr("משהו השתבש. אפשר לנסות שוב"); }
+    } catch (e) { setErr(e instanceof Error && e.message ? e.message : "משהו השתבש. אפשר לנסות שוב"); }
     setBusy(false);
   }
 
   const lastOut = [...msgs].reverse().find((m) => m.direction === "out");
   // In the simulator the user is the customer, so the customer's bubbles sit on "my" side.
   const mine = (m: Msg) => (mode === "sim" ? m.direction === "in" : m.direction === "out");
+  // Picture a message carries: an incoming photo, or an outgoing image message.
+  const media = (m: Msg) => m.payload?.mediaUrl ?? (m.payload?.type === "image" ? m.payload.link : undefined);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -87,7 +120,13 @@ export function Chat({ businessId, conversationId: initial, mode, as = "student"
             return (
               <div key={m.id} className={`flex flex-col ${mine(m) ? "items-start" : "items-end"}`}>
                 <div className={`max-w-[85%] rounded-xl px-3 py-1.5 shadow-[0_1px_0_rgba(16,35,28,0.08)] ${mine(m) ? "rounded-tr-sm bg-bubble" : "rounded-tl-sm bg-white"}`}>
-                  <p className="whitespace-pre-wrap break-words text-[0.92rem]">{m.body}</p>
+                  {media(m) && (
+                    <a href={`/api/b/${businessId}/media?u=${encodeURIComponent(media(m)!)}`} target="_blank" rel="noreferrer" className="-mx-1.5 mb-1 mt-0.5 block">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={`/api/b/${businessId}/media?u=${encodeURIComponent(media(m)!)}`} alt="תמונה" className="max-h-56 w-full rounded-lg bg-white/50 object-cover" />
+                    </a>
+                  )}
+                  {!(media(m) && m.body === "[תמונה]") && <p className="whitespace-pre-wrap break-words text-[0.92rem]">{m.body}</p>}
                   <p className="mt-0.5 flex items-center gap-1.5 text-[0.68rem] text-muted" dir="ltr">
                     <span>{time(m.at)}</span>
                     {m.direction === "out" && m.sentBy === "human" && <span>נציג</span>}
@@ -135,15 +174,27 @@ export function Chat({ businessId, conversationId: initial, mode, as = "student"
         <div ref={end} />
       </div>
       {err && <p className="bg-danger-soft px-3 py-1.5 text-sm text-danger">{err}</p>}
+      {mode === "sim" && (
+        <div className="flex justify-end border-t border-line bg-surface px-2.5 pt-1.5">
+          <button type="button" className="rounded px-1.5 py-0.5 text-[0.78rem] text-muted hover:text-bottle hover:underline disabled:opacity-50" disabled={busy}
+            onClick={() => send({ reset: true })}>↺ {resetLabel}</button>
+        </div>
+      )}
       {(mode === "sim" || cid) && (
-        <form className="flex gap-2 border-t border-line bg-surface p-2.5"
+        <form className={`flex gap-2 bg-surface p-2.5 ${mode === "sim" ? "pt-1" : "border-t border-line"}`}
           onSubmit={(e) => { e.preventDefault(); const t = text.trim(); if (t) { setText(""); send({ text: t }); } }}>
-          <input className="input" value={text} onChange={(e) => setText(e.target.value)} aria-label="הודעה"
+          <input className="input min-w-0 flex-1" value={text} onChange={(e) => setText(e.target.value)} aria-label="הודעה"
+            onPaste={images && mode === "sim" ? (e) => { const f = [...e.clipboardData.files].find((x) => x.type.startsWith("image/")); if (f) { e.preventDefault(); sendImage(f); } } : undefined}
             placeholder={placeholder ?? (mode === "sim" ? "הודעה בתור לקוח" : "תשובה ללקוח (הבוט יושהה בשיחה הזאת)")} />
-          <button className="btn btn-primary" disabled={busy || !text.trim()}>שליחה</button>
-          {mode === "sim" && (
-            <button type="button" className="btn btn-quiet" disabled={busy} onClick={() => send({ reset: true })}>שיחה חדשה</button>
+          {images && mode === "sim" && (
+            <>
+              <input ref={fileInput} type="file" accept="image/*" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; sendImage(f); }} />
+              <button type="button" className="btn btn-quiet shrink-0 px-3" disabled={busy} onClick={() => fileInput.current?.click()}
+                title="שליחת תמונה (ת״ז, צילום מסך של SMS)" aria-label="שליחת תמונה">📎</button>
+            </>
           )}
+          <button className="btn btn-primary" disabled={busy || !text.trim()}>{busy ? "…" : "שליחה"}</button>
+
         </form>
       )}
     </div>

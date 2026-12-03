@@ -227,7 +227,7 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
       const bal = await balanceOf(s.id);
       await messageStudent(c.b, s, `היי ${s.firstName}, קיבלנו תשלום של ${nis(cmd.amount)}${cmd.method ? ` ב${cmd.method}` : ""} 🙏\n${bal.balance > 0 ? `יתרה לתשלום: ${nis(bal.balance)}` : bal.balance < 0 ? `יש לך זכות של ${nis(-bal.balance)}` : "אין יתרה פתוחה 👌"}`,
         { name: st.templates.studentNotice, params: [s.firstName, `התקבל תשלום של ${nis(cmd.amount)}`] });
-      return c.text(`נרשם ✅ ${nis(cmd.amount)} מ${fullName(s)}${cmd.method ? ` (${cmd.method})` : ""}.\nיתרה שלו עכשיו: ${nis(bal.balance)}. שלחתי לו אישור.`);
+      return c.text(`נרשם ✅ ${nis(cmd.amount)} מ${fullName(s)}${cmd.method ? ` (${cmd.method})` : ""}.\n${bal.balance > 0 ? `עוד חייב ${nis(bal.balance)}` : bal.balance < 0 ? `יש לו זכות של ${nis(-bal.balance)}` : "הכל שולם 👌"}. שלחתי לו אישור.`);
     }
     case "debts": {
       const rows = (await Promise.all(people.map(async (p) => ({ p, bal: await balanceOf(p.id) })))).filter((x) => x.bal.balance > 0).sort((a, b) => b.bal.balance - a.bal.balance);

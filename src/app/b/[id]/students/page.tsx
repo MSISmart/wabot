@@ -5,7 +5,7 @@ import { addStudentAction } from "@/app/driving-actions";
 import { Flash, PageHead } from "@/components/flash";
 import { Submit } from "@/components/ui";
 import { balanceOf, fullName, lessonsTowardTest, settingsOf } from "@/driving/core";
-import { STATUS_HE, gearHe, nis } from "@/driving/view";
+import { STATUS_HE, gearHe, nis, phoneHe } from "@/driving/view";
 import { requireBusiness } from "@/lib/auth";
 import { DateTime } from "luxon";
 
@@ -41,7 +41,7 @@ export default async function Students({ params, searchParams }: { params: Promi
           <ul className="space-y-1">
             {pending.map(({ s }) => (
               <li key={s.id} className="flex flex-wrap items-center gap-3">
-                <Link href={`/b/${id}/students/${s.id}`} className="font-medium text-bottle hover:underline">{fullName(s) || s.phone}</Link>
+                <Link href={`/b/${id}/students/${s.id}`} className="font-medium text-bottle hover:underline">{fullName(s) || phoneHe(s.phone)}</Link>
                 <span className="text-sm text-muted">{s.city} · {gearHe(s.gear)} · נרשם {DateTime.fromJSDate(s.createdAt, { zone: tz }).toFormat("d/M")}</span>
                 <Link href={`/b/${id}/students/${s.id}`} className="btn btn-quiet btn-sm">לבדיקה ואישור</Link>
               </li>
@@ -77,7 +77,7 @@ export default async function Students({ params, searchParams }: { params: Promi
                     </td>
                     <td className={`px-3 tabular-nums ${bal.balance > 0 ? "font-medium text-danger" : ""}`}>{nis(bal.balance)}</td>
                     <td className="px-3 text-sm">{nx ? DateTime.fromJSDate(nx, { zone: tz }).toFormat("d/M HH:mm") : "—"}</td>
-                    <td className="px-3 text-sm text-muted" dir="ltr">{s.phone}</td>
+                    <td className="px-3 text-sm text-muted" dir="ltr">{phoneHe(s.phone)}</td>
                   </tr>
                 );
               })}

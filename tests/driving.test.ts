@@ -517,8 +517,9 @@ describe("scheduled jobs", () => {
     expect((await out(wa)).length).toBe(count);
   });
   it("daily summary goes to the instructor once a day", async () => {
-    const evening = DateTime.now().setZone(TZ).set({ hour: 20, minute: 30 });
-    if (evening.weekday === 6) return;
+    // A day no other test touches (other tests may run jobs "now", which can be after 20:00).
+    let evening = DateTime.now().setZone(TZ).plus({ days: 4 }).set({ hour: 20, minute: 30 });
+    if (evening.weekday === 6) evening = evening.plus({ days: 1 });
     const before = (await instructorOut()).length;
     await runDrivingJobs(evening.toJSDate());
     await runDrivingJobs(evening.plus({ minutes: 10 }).toJSDate());

@@ -1,5 +1,5 @@
 import { DateTime } from "luxon";
-import { and, eq, gte, inArray, isNull, lt } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import type { Business } from "@/db/schema";
 import { logEvent } from "@/lib/log";
@@ -78,11 +78,14 @@ async function dailySummary(b: Business, now: Date) {
   const local = DateTime.fromJSDate(now, { zone: b.timezone });
   if (local.toFormat("HH:mm") < st.dailySummaryAt || local.weekday === 6) return 0;
   const db = await getDb();
-  const [done] = await db.select({ id: schema.events.id }).from(schema.events).where(and(eq(schema.events.businessId, b.id), eq(schema.events.type, "daily_summary"), gte(schema.events.createdAt, local.startOf("day").toJSDate()))).limit(1);
+  // Once per local day: the day is stored on the event, so a late cron run can't send it twice.
+  const day = local.toISODate()!;
+  const [done] = await db.select({ id: schema.events.id }).from(schema.events).where(and(eq(schema.events.businessId, b.id), eq(schema.events.type, "daily_summary"),
+    gte(schema.events.createdAt, new Date(Math.min(now.getTime(), Date.now()) - 2 * 864e5)), sql`${schema.events.data}->>'day' = ${day}`)).limit(1);
   if (done) return 0;
   const tomorrow = local.plus({ days: 1 }).startOf("day");
   const rows = (await lessonsBetween(b, tomorrow.toJSDate(), tomorrow.endOf("day").toJSDate())).filter(({ l }) => l.status === "booked");
-  await logEvent(b.id, "info", "daily_summary", "סיכום יומי נשלח");
+  await logEvent(b.id, "info", "daily_summary", "סיכום יומי נשלח", { day });
   const lines = rows.map(({ l, s }) => `${DateTime.fromJSDate(l.startAt, { zone: b.timezone }).toFormat("HH:mm")} ${fullName(s)}${l.units !== 100 ? ` (${l.units / 100})` : ""}`);
   await alertInstructor(b, rows.length ? `מחר, ${DAY_WORD(tomorrow.toISODate()!, b.timezone)}: ${rows.length} שיעורים\n${lines.join("\n")}` : `מחר, ${DAY_WORD(tomorrow.toISODate()!, b.timezone)}, אין שיעורים.`);
   return 1;

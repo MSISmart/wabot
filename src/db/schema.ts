@@ -241,3 +241,12 @@ export type Conversation = typeof conversations.$inferSelect;
 export type Message = typeof messages.$inferSelect;
 export type Appointment = typeof appointments.$inferSelect;
 export type Job = typeof jobs.$inferSelect;
+
+/** Pictures sent from the simulator ("sim:<id>" media URLs). Test data only; real pictures stay at Kapso. */
+export const simMedia = pgTable("sim_media", {
+  id: id(),
+  businessId: uuid("business_id").notNull().references(() => businesses.id, { onDelete: "cascade" }),
+  mime: text("mime").notNull(),
+  data: text("data").notNull(), // base64
+  createdAt: created(),
+});

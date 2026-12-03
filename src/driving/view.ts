@@ -14,3 +14,4 @@ export const KIND_HE: Record<Lesson["kind"], string> = { lesson: "שיעור", i
 export const unitsHe = (u: number) => (u === 100 ? "יחידה" : u === 200 ? "כפול" : u === 150 ? "שיעור וחצי" : u === 300 ? "משולש" : `${u / 100} יחידות`);
 export const nis = (n: number) => `${n.toLocaleString("he-IL")} ₪`;
 export const gearHe = (g: Student["gear"]) => (g === "auto" ? "אוטומט" : g === "manual" ? "ידני" : "—");
+export const phoneHe = (p: string) => (p.startsWith("sim-") ? "תלמיד בדיקה" : p);
