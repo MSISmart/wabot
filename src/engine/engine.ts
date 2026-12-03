@@ -3,6 +3,7 @@ import { and, asc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import type { Automation, Business, Contact, Conversation, Service } from "@/db/schema";
 import { hoursText } from "@/lib/defaults";
+import { transcript } from "@/lib/llm";
 import { logEvent } from "@/lib/log";
 import { fmtDay, fmtTime, isoDate, parseDay, parseTime, relativeDayLabel } from "@/lib/time";
 import { aiAvailable, aiInterpret } from "./ai";
@@ -108,7 +109,7 @@ export class Run {
     this.state = { automationId: a.id, stepId: a.definition.start, vars: { phone: this.contact.waId }, awaiting: false, retries: 0, at: 0 };
     if (this.contact.name) this.state.vars.name = this.contact.name;
     // A full sentence as the opening message ("אפשר תור מחר ב-10?") is worth understanding before showing a menu.
-    if (!byKeyword && inb.kind === "text" && inb.text.trim().split(/\s+/).length >= 3 && (await this.tryAI(inb.text))) return;
+    if (!byKeyword && inb.kind === "text" && inb.text.trim().split(/\s+/).length >= 3 && (await this.tryAI(inb.text, true))) return;
     return this.runFrom(a.definition.start);
   }
 
@@ -146,11 +147,18 @@ export class Run {
   }
 
   // ---------- AI (understanding only) ----------
-  async tryAI(text: string): Promise<boolean> {
+  async tryAI(text: string, opening = false): Promise<boolean> {
     if (!aiAvailable(this.business) || !this.state) return false;
-    const r = await aiInterpret(this.business, this.services, text, this.now);
+    const history = await transcript(this.conversation.id, { in: "לקוח", out: "העסק" });
+    const r = await aiInterpret(this.business, this.services, text, this.now, history);
     if (!r) return false;
     if (r.intent === "human") { await this.handoff("העברתי את השיחה לנציג, נחזור אליך בהקדם 🙏"); return true; }
+    if (r.intent === "smalltalk" && r.answer) {
+      // a friendly word back; at the start of a conversation the menu follows, mid-flow the open question stays open
+      await this.text(r.answer);
+      if (opening) await this.runFrom(this.automation.definition.start);
+      return true;
+    }
     if (r.intent === "question" && r.answer) {
       await this.text(r.answer);
       await this.runFrom(this.state.awaiting ? this.state.stepId : this.automation.definition.start);

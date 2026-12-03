@@ -6,7 +6,8 @@ import { deliver } from "@/engine/deliver";
 import type { Inbound, OutMsg } from "@/engine/types";
 import { logEvent } from "@/lib/log";
 import { parseTime } from "@/lib/time";
-import { aiRegistration, aiStudentIntent, drivingAiOn, isHHMM, isISODate, type StudentIntent } from "./ai";
+import { transcript } from "@/lib/llm";
+import { aiRegistration, aiStudentIntent, drivingAiOn, type RegFields, type StudentContext, type StudentIntent } from "./ai";
 import {
   balanceOf, bookLesson, encryptId, fullName, lessonsTowardTest, nowIn, openDays, settingsOf, slotsOn, studentRuleCheck,
   upcomingLessons, validIsraeliId, hoursFor,
@@ -129,44 +130,56 @@ async function registration(c: Ctx, s: Student, text: string, media: Inbound[], 
   }
 
   const t = norm(text);
+  let aiReply: string | null = null;
   if (reply?.startsWith("gear:")) patch.gear = reply.slice(5) as Student["gear"];
   else if (text) {
-    // static understanding of the field we asked for
-    if (asking === "first_name" || asking === "last_name") {
-      const words = GREETING.test(norm(text)) ? [] : text.replace(/^(אני|שמי|קוראים לי|השם שלי)\s+/, "").trim().split(/\s+/).filter((w) => /^[\p{L}'׳-]+$/u.test(w));
-      if (asking === "first_name" && words.length >= 1 && words.length <= 4) { patch.firstName = words[0]; if (words.length > 1) patch.lastName = words.slice(1).join(" "); }
-      else if (asking === "last_name" && words.length >= 1 && words.length <= 3) patch.lastName = words.join(" ");
-    }
-    if (asking === "address") {
-      const m = text.match(/^(?:רחוב\s+|רח'?\s+)?(.+?)\s+(\d+[א-ת]?)(?:\s*\/\s*\d+)?\s*,?\s*(.*)$/);
-      if (m) { patch.street = m[1].replace(/,$/, ""); patch.houseNumber = m[2]; if (m[3]) patch.city = m[3].replace(/^ב/, "").trim(); }
-      else if (s.street && s.houseNumber && !s.city && text.split(/\s+/).length <= 3) patch.city = text.trim();
-    }
-    if (asking === "gear" || /ידני|אוטומט/.test(t)) {
-      if (/ידני|גיר רגיל|רגיל/.test(t)) patch.gear = "manual";
-      else if (/אוטומט/.test(t)) patch.gear = "auto";
-    }
-    const digits = text.replace(/[\s-]/g, "").match(/\d{5,9}/)?.[0];
-    if ((asking === "id" || (digits && digits.length === 9)) && digits) {
-      if (validIsraeliId(digits)) Object.assign(patch, { idNumberEnc: encryptId(digits.padStart(9, "0")), idLast4: digits.slice(-4), idStatus: "pending" as const });
-      else if (asking === "id") problem = "מספר תעודת הזהות לא נראה תקין (ספרת הביקורת לא מתאימה). אפשר לבדוק ולשלוח שוב, או לשלוח תמונה של התעודה.";
-    }
     if ((asking === "sms1" || asking === "sms2") && /עוד לא|אין לי|לא קיבלתי|מה זה/.test(t)) {
       await setFlow(s, "registering", { asking });
       return c.text("אין בעיה 🙂 ככה זה עובד:\n1. מגישים באתר משרד התחבורה בקשה לרישיון והצהרת בריאות, ומקבלים SMS ראשון.\n2. מצטלמים ועושים בדיקת עיניים באחת מתחנות הצילום.\n3. מגיע SMS שני שמאשר להתחיל שיעורים מעשיים.\nכשיגיעו, שלח לי צילומי מסך ונמשיך. בינתיים אפשר לשאול אותי כל שאלה.");
     }
-    // AI fills in whatever else the message contains ("דני כהן, הרצל 5 חולון, אוטומט")
-    const unclear = !Object.keys(patch).length && !media.length;
-    if ((unclear || text.length > 25) && drivingAiOn(c.b)) {
-      const r = await aiRegistration(c.b, text, asking);
-      if (r) {
-        if (r.first_name && !patch.firstName && !s.firstName) patch.firstName = r.first_name;
-        if (r.last_name && !patch.lastName && !s.lastName) patch.lastName = r.last_name;
-        if (r.street && !patch.street) patch.street = r.street;
-        if (r.house_number && !patch.houseNumber) patch.houseNumber = r.house_number;
-        if (r.city && !patch.city) patch.city = r.city;
-        if (r.gear && !patch.gear) patch.gear = r.gear;
-        if (r.id_number && !patch.idNumberEnc && validIsraeliId(r.id_number)) Object.assign(patch, { idNumberEnc: encryptId(r.id_number.replace(/\D/g, "").padStart(9, "0")), idLast4: r.id_number.replace(/\D/g, "").slice(-4), idStatus: "pending" as const });
+    // ID numbers are checked by code (check digit), never by the AI
+    const digits = text.replace(/[\s-]/g, "").match(/\d{5,10}/)?.[0];
+    const setId = (d: string) => {
+      if (validIsraeliId(d)) Object.assign(patch, { idNumberEnc: encryptId(d.padStart(9, "0")), idLast4: d.slice(-4), idStatus: "pending" as const });
+      else if (asking === "id") problem = d.length > 9
+        ? "מספר תעודת זהות הוא עד 9 ספרות, כולל ספרת הביקורת. אפשר לבדוק ולשלוח שוב, או לשלוח תמונה של התעודה."
+        : "מספר תעודת הזהות לא נראה תקין (ספרת הביקורת לא מתאימה). אפשר לבדוק ולשלוח שוב, או לשלוח תמונה של התעודה.";
+    };
+    if (digits && (asking === "id" || digits.length === 9)) setId(digits);
+
+    // Free text: the AI reads it in context (names, address, questions, worries); code checks every field.
+    let r: RegFields | null = null;
+    if (drivingAiOn(c.b) && !/^[\d\s-]+$/.test(text.trim())) {
+      r = await aiRegistration(c.b, text, { asking: ASKING[asking], have: haveText(s), history: await transcript(c.conv.id, { in: "תלמיד", out: "עוזר" }) });
+    }
+    if (r) {
+      const word = (v: string | null) => (v && /^[\p{L}'׳"״ -]{1,40}$/u.test(v) ? v.trim() : null);
+      let first = word(r.first_name), last = word(r.last_name);
+      if (asking === "last_name" && first && !last && s.firstName && first !== s.firstName) { last = first; first = null; }
+      if (first && !s.firstName) patch.firstName = first;
+      if (last && !s.lastName) patch.lastName = last;
+      const addr = asking === "address";
+      if (r.street && (addr || !s.street)) patch.street = r.street;
+      if (r.house_number && /^\d{1,4}[א-ת]?$/.test(r.house_number) && (addr || !s.houseNumber)) patch.houseNumber = r.house_number;
+      if (r.city && (addr || !s.city)) patch.city = r.city;
+      if (r.gear) patch.gear = r.gear;
+      if (r.id_number && !patch.idNumberEnc && !problem && r.id_number !== digits) setId(r.id_number);
+      if (r.kind !== "info" && r.reply) aiReply = r.reply;
+    } else {
+      // static understanding of the field we asked for
+      if (asking === "first_name" || asking === "last_name") {
+        const words = GREETING.test(norm(text)) ? [] : text.replace(/^(אני|שמי|קוראים לי|השם שלי)\s+/, "").trim().split(/\s+/).filter((w) => /^[\p{L}'׳-]+$/u.test(w));
+        if (asking === "first_name" && words.length >= 1 && words.length <= 4) { patch.firstName = words[0]; if (words.length > 1) patch.lastName = words.slice(1).join(" "); }
+        else if (asking === "last_name" && words.length >= 1 && words.length <= 3) patch.lastName = words.join(" ");
+      }
+      if (asking === "address") {
+        const m = text.match(/^(?:רחוב\s+|רח'?\s+)?(.+?)\s+(\d+[א-ת]?)(?:\s*\/\s*\d+)?\s*,?\s*(.*)$/);
+        if (m) { patch.street = m[1].replace(/,$/, ""); patch.houseNumber = m[2]; if (m[3]) patch.city = m[3].replace(/^ב/, "").trim(); }
+        else if (s.street && s.houseNumber && !s.city && text.split(/\s+/).length <= 3) patch.city = text.trim();
+      }
+      if (asking === "gear" || /ידני|אוטומט/.test(t)) {
+        if (/ידני|גיר רגיל|רגיל/.test(t)) patch.gear = "manual";
+        else if (/אוטומט/.test(t)) patch.gear = "auto";
       }
     }
   }
@@ -174,17 +187,21 @@ async function registration(c: Ctx, s: Student, text: string, media: Inbound[], 
   if (problem) return c.text(problem);
 
   const left = missing(c, s);
+  if (aiReply) await c.text(aiReply);
   if (!left.length) return finishRegistration(c, s);
-  if (left[0] === asking && !Object.keys(patch).length && (text || media.length)) {
-    // nothing understood: answer a question if that's what it was, then ask again
-    if (text && text.length > 3 && /\?|מה|איך|כמה|מתי|למה|האם/.test(text) && drivingAiOn(c.b)) {
-      const r = await aiStudentIntent(c.b, text, c.now, "the student is in the middle of registration");
-      if (r?.intent === "question" && r.answer) await c.text(r.answer);
-    } else await c.text("לא הצלחתי להבין 🙈");
-  }
+  if (!aiReply && left[0] === asking && !Object.keys(patch).length && (text || media.length)) await c.text("לא הצלחתי להבין 🙈");
   await setFlow(s, "registering", { asking: left[0] });
   return c.send(question(c, s, left[0]));
 }
+
+const ASKING: Record<Need, string> = {
+  first_name: "the student's first and last name", last_name: "the student's last name",
+  address: "home address (street, house number, city) for pickups", gear: "manual or automatic car",
+  id: "Israeli ID number (or a photo of the ID card)", sms1: "a screenshot of the first SMS from the Ministry of Transport",
+  sms2: "a screenshot of the second SMS from the Ministry of Transport",
+};
+const haveText = (s: Student) => [s.firstName && `first name ${s.firstName}`, s.lastName && `last name ${s.lastName}`,
+  s.street && `street ${s.street} ${s.houseNumber}`, s.city && `city ${s.city}`, s.gear && `gear ${s.gear}`, s.idStatus !== "missing" && "ID"].filter(Boolean).join(", ");
 
 async function finishRegistration(c: Ctx, s: Student) {
   await setFlow(s, "idle");
@@ -207,9 +224,10 @@ async function pendingApproval(c: Ctx, s: Student, text: string, media: Inbound[
   if (media.length) return c.text("קיבלתי, תודה. העברתי למורה 👍").then(() => alertInstructor(c.b, `${fullName(s)} שלח קובץ נוסף בזמן שהוא ממתין לאישור.`))
     .then(async () => { for (const m of media) if (m.mediaUrl) await alertInstructor(c.b, { type: "image", link: m.mediaUrl, caption: fullName(s), text: fullName(s) }); });
   if (text && drivingAiOn(c.b)) {
-    const r = await aiStudentIntent(c.b, text, c.now, "the student is waiting for the instructor to approve the registration and cannot book yet");
-    if (r?.intent === "question" && r.answer) return c.text(r.answer + "\n\n(הפרטים שלך אצל המורה לאישור, אעדכן ברגע שיאושרו.)");
+    const r = await aiStudentIntent(c.b, text, c.now, await studentContext(c, s, "the student finished registering and is WAITING for the instructor to approve; lessons cannot be booked yet"));
+    if (r?.intent === "question" && r.reply) return c.text(r.reply + "\n\n(הפרטים שלך אצל המורה לאישור, אעדכן ברגע שיאושרו.)");
     if (r?.intent === "human") return humanHandoff(c, s, text);
+    if (r?.intent === "smalltalk" && r.reply) return c.text(r.reply);
   }
   return c.text("הפרטים שלך אצל המורה לאישור ⏳ אעדכן אותך כאן ברגע שיאושרו, ואז נקבע שיעור ראשון.");
 }
@@ -225,28 +243,115 @@ function staticIntent(t: string): StudentIntent["intent"] | null {
   if (/מתי (אתה |את )?פנוי|מתי יש מקום|יש (לך )?מקום|מה פנוי|זמינות|מה יש פנוי|יש זמן/.test(t) && !/תקבע|לקבוע|קבע/.test(t)) return "availability";
   if (/תקבע|לקבוע|קבע לי|אפשר שיעור|רוצה שיעור|שיעור (ב|ל)|תור/.test(t)) return "book";
   if (/לדבר עם|נציג|בן אדם|תתקשר|שיחזור אלי/.test(t)) return "human";
-  if (/^(היי|הי|שלום|תודה|תודה רבה|אוקי|אוקיי|סבבה|מעולה|בסדר|👍|🙏)$/.test(t)) return "greeting";
+  if (/^(היי|הי|שלום|תודה|תודה רבה|אוקי|אוקיי|סבבה|מעולה|בסדר|👍|🙏)$/.test(t)) return "greeting" as StudentIntent["intent"];
   return null;
+}
+
+const lessonDay = (c: Ctx, l: Lesson) => DateTime.fromJSDate(l.startAt, { zone: c.tz }).toISODate()!;
+
+/** What the AI needs to understand a message in context: the conversation, the student's lessons, what is in progress. */
+async function studentContext(c: Ctx, s: Student, flow?: string): Promise<StudentContext> {
+  const up = await upcomingLessons(s.id, 6);
+  return {
+    firstName: s.firstName,
+    upcoming: up.map((l) => `${lessonDay(c, l)} ${DateTime.fromJSDate(l.startAt, { zone: c.tz }).toFormat("HH:mm")} (${unitsLabel(l.units)})`),
+    flow: flow ?? flowText(s),
+    history: await transcript(c.conv.id, { in: "תלמיד", out: "עוזר" }),
+  };
+}
+function flowText(s: Student) {
+  const f = s.flow;
+  if (!f) return "";
+  const d = f.data as BookData;
+  if (f.flow === "booking") {
+    const so = { date: d.date ?? null, after: d.after ?? null, before: d.before ?? null, day_part: d.dayPart ?? null, units: d.units ?? 100 };
+    return `helping the student pick a lesson time${d.moveFrom ? " (MOVING an existing lesson to a new time)" : ""}. Chosen so far: ${JSON.stringify(so)}`;
+  }
+  if (f.flow === "cancelling") return "asked the student to confirm cancelling a lesson";
+  if (f.flow === "moving") return "asked the student which lesson to move";
+  return "";
+}
+
+async function menu(c: Ctx, s: Student) {
+  await setFlow(s, "idle");
+  return c.list(`היי ${s.firstName}, במה אפשר לעזור?`, "אפשרויות", [
+    { id: "act:book", title: "לקבוע שיעור" }, { id: "menu:next", title: "השיעורים שלי" }, { id: "menu:cancel", title: "לבטל או להזיז שיעור" },
+    { id: "menu:balance", title: "כמה אני חייב" }, { id: "menu:human", title: "לדבר עם המורה" },
+  ]);
 }
 
 async function active(c: Ctx, s: Student, text: string, reply?: string) {
   const t = norm(text);
   // taps on buttons and list rows
   if (reply) {
+    const fd = (s.flow?.data ?? {}) as BookData;
     if (reply.startsWith("menu:")) return handleMenuReply(c, s, reply);
     if (reply === "act:book") return booking(c, s, {});
-    if (reply === "act:later") return c.text("אין בעיה. כשתרצה, פשוט כתוב לי מתי נוח לך 🙂");
-    if (reply === "act:other") return booking(c, s, {});
-    if (reply.startsWith("day:")) return booking(c, s, { ...(s.flow?.data ?? {}), date: reply.slice(4), time: null });
-    if (reply.startsWith("slot:")) { const [, date, hh, mm] = reply.split(":"); return booking(c, s, { ...(s.flow?.data ?? {}), date, time: `${hh}:${mm}` }); }
-    if (reply === "more:days") return booking(c, s, { ...(s.flow?.data ?? {}), date: null, page: ((s.flow?.data.page as number) ?? 0) + 1 });
+    if (reply === "act:later") { await setFlow(s, "idle"); return c.text("אין בעיה. כשתרצה, פשוט כתוב לי מתי נוח לך 🙂"); }
+    if (reply === "act:other") return booking(c, s, { moveFrom: fd.moveFrom, units: fd.units });
+    if (reply.startsWith("day:")) return booking(c, s, { ...fd, date: reply.slice(4), time: null });
+    if (reply.startsWith("slot:")) { const [, date, hh, mm] = reply.split(":"); return booking(c, s, { ...fd, date, time: `${hh}:${mm}` }); }
+    if (reply === "more:days") return booking(c, s, { ...fd, date: null, page: (fd.page ?? 0) + 1 });
     if (reply.startsWith("cancel:")) return cancelLesson(c, s, reply.slice(7));
+    if (reply.startsWith("move:")) return startMove(c, s, reply.slice(5), ((s.flow?.data as { wish?: BookData } | undefined)?.wish ?? {}));
     if (reply === "keep") { await setFlow(s, "idle"); return c.text("מעולה, השיעור נשאר כמו שהוא 👍"); }
     if (reply.startsWith("rem:ok:")) return c.text("מעולה, נתראה! 🚗");
     if (reply.startsWith("rem:no:")) return cancelLesson(c, s, reply.slice(7));
   }
   if (!t) return c.text("קיבלתי 👍");
 
+  // a plain yes/no to the question the bot just asked
+  if (s.flow?.flow === "cancelling" && /^(כן|לבטל|בטל)/.test(t) && s.flow.data.lessonId) return cancelLesson(c, s, s.flow.data.lessonId as string);
+  if (s.flow?.flow === "cancelling" && /^(לא|השאר|עזוב)/.test(t)) { await setFlow(s, "idle"); return c.text("מעולה, השיעור נשאר 👍"); }
+
+  // Free text: the AI reads it with the whole conversation; code decides what happens.
+  if (drivingAiOn(c.b)) {
+    const ai = await aiStudentIntent(c.b, text, c.now, await studentContext(c, s));
+    if (ai) return act(c, s, ai, text);
+  }
+  return activeStatic(c, s, text);
+}
+
+async function act(c: Ctx, s: Student, ai: StudentIntent, text: string): Promise<unknown> {
+  const t = norm(text);
+  const fd = (s.flow?.flow === "booking" ? s.flow.data : {}) as BookData;
+  switch (ai.intent) {
+    case "book": case "availability": {
+      const d: BookData = { ...fd };
+      if (ai.date && ai.date !== d.date) { d.date = ai.date; d.time = null; }
+      if (!ai.date && !d.date) d.date = parseDate(text, c.now); // safety net for a date the AI missed
+      if (ai.time) d.time = ai.time;
+      if (ai.after || ai.before || ai.day_part) { d.after = ai.after; d.before = ai.before; d.dayPart = ai.day_part; d.page = 0; if (!ai.time) d.time = null; }
+      if (ai.units) d.units = ai.units;
+      d.browse = ai.intent === "availability";
+      if (d.browse) d.time = null;
+      return booking(c, s, d);
+    }
+    case "reschedule": return reschedule(c, s, ai, text);
+    case "cancel": {
+      const up = await upcomingLessons(s.id);
+      const pick = ai.lesson_date ? up.filter((l) => lessonDay(c, l) === ai.lesson_date) : [];
+      if (pick.length === 1) {
+        await setFlow(s, "cancelling", { lessonId: pick[0].id });
+        return c.buttons(`לבטל את השיעור ב${c.fmtLesson(pick[0])}?`, [{ id: `cancel:${pick[0].id}`, title: "כן, לבטל" }, { id: "keep", title: "לא, להשאיר" }]);
+      }
+      if (ai.lesson_date && up.length && !pick.length) await c.text(`אין לך שיעור ב${DAY_WORD(ai.lesson_date, c.tz)}.`);
+      return cancelFlow(c, s);
+    }
+    case "balance": return balanceReply(c, s);
+    case "next_lesson": return nextLessons(c, s);
+    case "lesson_count": return lessonCount(c, s);
+    case "question": return ai.reply ? c.text(ai.reply) : humanHandoff(c, s, text);
+    case "human": return humanHandoff(c, s, text);
+    case "smalltalk": return c.text(ai.reply || (/תודה/.test(t) ? "בכיף! 🙂" : `היי ${s.firstName}! 👋 אפשר לכתוב לי מתי נוח לך לשיעור, לבטל או להזיז שיעור, או לשאול כמה נשאר לשלם.`));
+    case "decline": await setFlow(s, "idle"); return c.text(ai.reply || "אין בעיה 🙂 כשתרצה, פשוט כתוב לי.");
+    default: return ai.reply ? c.text(ai.reply) : menu(c, s);
+  }
+}
+
+/** Without AI (or when it failed): the original rule-based understanding. */
+async function activeStatic(c: Ctx, s: Student, text: string) {
+  const t = norm(text);
   // continuing a booking conversation: "ביום שלישי" then "ב-5"
   if (s.flow?.flow === "booking") {
     const date = parseDate(text, c.now), dayPart = parseDayPart(t), units = parseUnits(t);
@@ -258,40 +363,23 @@ async function active(c: Ctx, s: Student, text: string, reply?: string) {
       return booking(c, s, { ...d, ...(date ? { date } : {}), ...(time ? { time } : { time: date ? null : d.time }), ...(dayPart ? { dayPart } : {}), ...(after ? { after } : {}), ...(units ? { units } : {}) });
     }
   }
-  if (s.flow?.flow === "cancelling" && /^(כן|לבטל|בטל)/.test(t) && s.flow.data.lessonId) return cancelLesson(c, s, s.flow.data.lessonId as string);
-  if (s.flow?.flow === "cancelling" && /^(לא|השאר|עזוב)/.test(t)) { await setFlow(s, "idle"); return c.text("מעולה, השיעור נשאר 👍"); }
-
   let intent = staticIntent(t);
-  let ai: StudentIntent | null = null;
   const parsedDate = parseDate(text, c.now);
   if (!intent && parsedDate) intent = "book";
-  if ((!intent || intent === "book" || intent === "availability") && drivingAiOn(c.b) && text.length > 2) {
-    ai = await aiStudentIntent(c.b, text, c.now, s.flow?.flow === "booking" ? `booking in progress: ${JSON.stringify(s.flow.data)}` : "");
-    if (ai && (!intent || ai.intent === "book" || ai.intent === "availability")) intent = ai.intent;
-    if (ai) await logEvent(c.b.id, "info", "ai_understood", `AI הבין: ${ai.intent}${ai.date ? `, ${ai.date}` : ""}${ai.time ? ` ${ai.time}` : ""}${ai.after ? ` אחרי ${ai.after}` : ""}`, { text: text.slice(0, 200) });
-  }
-
   switch (intent) {
     case "book": case "availability": {
-      const dayPart = (ai?.day_part ?? parseDayPart(t)) as DayPart | null;
-      const after = (isHHMM(ai?.after) ? ai!.after : null) ?? (/אחרי/.test(t) ? parseTime(t) : null);
-      const time = isHHMM(ai?.time) ? ai!.time : !after && /\d/.test(t.replace(/\d{1,2}[./-]\d{1,2}/, "")) ? parseTime(t.replace(/\d{1,2}[./-]\d{1,2}/, "")) : null;
-      const date = isISODate(ai?.date) ? ai!.date : parsedDate;
-      const units = (ai?.units && [100, 150, 200, 300].includes(ai.units) ? ai.units : null) ?? parseUnits(t);
-      return booking(c, s, { date, time: intent === "availability" ? null : time, after, dayPart, units, browse: intent === "availability" });
+      const dayPart = parseDayPart(t);
+      const after = /אחרי/.test(t) ? parseTime(t) : null;
+      const time = !after && /\d/.test(t.replace(/\d{1,2}[./-]\d{1,2}/, "")) ? parseTime(t.replace(/\d{1,2}[./-]\d{1,2}/, "")) : null;
+      return booking(c, s, { date: parsedDate, time: intent === "availability" ? null : time, after, dayPart, units: parseUnits(t), browse: intent === "availability" });
     }
     case "cancel": return cancelFlow(c, s);
     case "balance": return balanceReply(c, s);
     case "next_lesson": return nextLessons(c, s);
     case "lesson_count": return lessonCount(c, s);
     case "human": return humanHandoff(c, s, text);
-    case "question": if (ai?.answer) return c.text(ai.answer); return humanHandoff(c, s, text);
-    case "greeting": return c.text(/תודה/.test(t) ? "בכיף! 🙂" : `היי ${s.firstName}! 👋 אפשר לכתוב לי מתי נוח לך לשיעור, לבטל שיעור, או לשאול כמה נשאר לשלם.`);
-    default:
-      return c.list(`היי ${s.firstName}, במה אפשר לעזור?`, "אפשרויות", [
-        { id: "act:book", title: "לקבוע שיעור" }, { id: "menu:next", title: "השיעורים שלי" }, { id: "menu:cancel", title: "לבטל שיעור" },
-        { id: "menu:balance", title: "כמה אני חייב" }, { id: "menu:human", title: "לדבר עם המורה" },
-      ]).then(() => setFlow(s, "idle"));
+    case "greeting" as StudentIntent["intent"]: return c.text(/תודה/.test(t) ? "בכיף! 🙂" : `היי ${s.firstName}! 👋 אפשר לכתוב לי מתי נוח לך לשיעור, לבטל שיעור, או לשאול כמה נשאר לשלם.`);
+    default: return menu(c, s);
   }
 }
 
@@ -302,36 +390,74 @@ export async function handleMenuReply(c: Ctx, s: Student, id: string) {
   if (id === "menu:human") return humanHandoff(c, s, "");
 }
 
+// ---------- moving a lesson ----------
+async function reschedule(c: Ctx, s: Student, ai: StudentIntent, text: string): Promise<unknown> {
+  const up = await upcomingLessons(s.id);
+  const wish: BookData = { date: ai.date, time: ai.time, after: ai.after, before: ai.before, dayPart: ai.day_part, units: ai.units };
+  if (!up.length) return act(c, s, { ...ai, intent: "book" }, text); // nothing to move: just book
+  let cands = ai.lesson_date ? up.filter((l) => lessonDay(c, l) === ai.lesson_date) : up;
+  if (!cands.length) cands = up;
+  if (cands.length > 1) {
+    await setFlow(s, "moving", { wish });
+    return c.list("איזה שיעור להזיז?", "השיעורים שלך", [...cands.slice(0, 9).map((l) => {
+      const st = DateTime.fromJSDate(l.startAt, { zone: c.tz });
+      return { id: `move:${l.id}`, title: `${DAY_WORD(st.toISODate()!, c.tz)} ${st.toFormat("HH:mm")}`, description: unitsLabel(l.units) };
+    }), { id: "keep", title: "לא להזיז" }]);
+  }
+  return startMove(c, s, cands[0].id, wish);
+}
+
+async function startMove(c: Ctx, s: Student, lessonId: string, wish: BookData) {
+  const db = await getDb();
+  const [l] = await db.select().from(schema.lessons).where(and(eq(schema.lessons.id, lessonId), eq(schema.lessons.studentId, s.id))).limit(1);
+  if (!l || l.status !== "booked" || l.startAt < new Date()) { await setFlow(s, "idle"); return c.text("השיעור הזה כבר לא פעיל."); }
+  if ((l.startAt.getTime() - Date.now()) / 3600_000 < c.st.cancelMinHours) {
+    await setFlow(s, "idle");
+    await alertInstructor(c.b, `${fullName(s)} ביקש להזיז את השיעור ב${c.fmtLesson(l)} (פחות מ-${c.st.cancelMinHours} שעות לפני).`);
+    return c.text(`אי אפשר להזיז לבד פחות מ-${c.st.cancelMinHours} שעות לפני השיעור. העברתי את הבקשה למורה, והוא יחזור אליך 🙏`);
+  }
+  return booking(c, s, { ...wish, units: wish.units ?? l.units, moveFrom: l.id });
+}
+
 // ---------- booking ----------
-type BookData = { date?: string | null; time?: string | null; after?: string | null; dayPart?: DayPart | null; units?: number | null; browse?: boolean; page?: number };
+type BookData = {
+  date?: string | null; time?: string | null; after?: string | null; before?: string | null; dayPart?: DayPart | null;
+  units?: number | null; browse?: boolean; page?: number; moveFrom?: string;
+};
 
 async function booking(c: Ctx, s: Student, d: BookData): Promise<unknown> {
   const st = c.st;
   let units = d.units ?? 100;
-  if (!st.studentUnits.includes(units)) {
+  if (!d.moveFrom && !st.studentUnits.includes(units)) {
     await c.text(`${unitsLabel(units)} אפשר לתאם ישירות מול המורה. בינתיים אקבע לך ${unitsLabel(st.studentUnits[0] ?? 100)}.`);
     units = st.studentUnits[0] ?? 100;
   }
-  const rule = await studentRuleCheck(c.b, s, d.date ?? c.now.toISODate()!);
+  const rule = await studentRuleCheck(c.b, s, d.date ?? c.now.toISODate()!, d.moveFrom);
   if (rule?.startsWith("max:")) { await setFlow(s, "idle"); return c.text(`יש לך כבר ${rule.slice(4)} שיעורים קבועים קדימה, וזה המקסימום. אחרי השיעור הבא אפשר לקבוע עוד 🙂`); }
   if (rule?.startsWith("day:") && d.date) { await setFlow(s, "booking", { ...d, units, date: null, time: null }); return c.text(`יש לך כבר שיעור ב${DAY_WORD(d.date, c.tz)}. איזה יום אחר נוח לך?`); }
   if (rule === "notActive") return c.text("עוד אי אפשר לקבוע שיעור, הפרטים שלך אצל המורה לאישור ⏳");
 
   const range = d.dayPart ? DAY_PARTS[d.dayPart] : null;
-  const fits = (slots: string[]) => slots.filter((t) => (!d.after || t >= d.after) && (!range || (t >= range[0] && t < range[1])));
-  const partLabel = d.after ? ` אחרי ${d.after}` : d.dayPart ? { morning: " בבוקר", noon: " בצהריים", afternoon: " אחה״צ", evening: " בערב" }[d.dayPart] : "";
+  const fits = (slots: string[]) => slots.filter((t) => (!d.after || t >= d.after) && (!d.before || t < d.before) && (!range || (t >= range[0] && t < range[1])));
+  const partLabel = d.after ? ` אחרי ${d.after}` : d.before ? ` לפני ${d.before}` : d.dayPart ? { morning: " בבוקר", noon: " בצהריים", afternoon: " אחה״צ", evening: " בערב" }[d.dayPart] : "";
+  const db = await getDb();
 
   if (d.date && d.time) {
-    const r = await bookLesson(c.b, { student: s, dateISO: d.date, time: d.time, units, source: "bot", now: c.now });
+    const [old] = d.moveFrom ? await db.select().from(schema.lessons).where(eq(schema.lessons.id, d.moveFrom)).limit(1) : [];
+    const r = await bookLesson(c.b, { student: s, dateISO: d.date, time: d.time, units, source: "bot", now: c.now, replaces: d.moveFrom, pickup: old?.pickup || undefined });
     if (r.ok) {
       await setFlow(s, "idle");
-      const db = await getDb();
+      if (old) {
+        await c.text(`הזזתי ✅ השיעור עבר ל${c.fmtLesson(r.lesson)}.\n(במקום ${c.fmtLesson(old)})\n📍 איסוף מ${r.lesson.pickup || `${s.street} ${s.houseNumber}, ${s.city}`}`);
+        if (st.notifyOnBooking || st.notifyOnCancel) await alertInstructor(c.b, `שיעור הוזז 🔁 ${fullName(s)}: מ${c.fmtLesson(old)} ל${c.fmtLesson(r.lesson)}`);
+        return;
+      }
       const first = (await db.select({ id: schema.lessons.id }).from(schema.lessons).where(eq(schema.lessons.studentId, s.id))).length === 1;
       await c.text(`נקבע ✅ ${c.fmtLesson(r.lesson)}.\n📍 איסוף מ${r.lesson.pickup || `${s.street} ${s.houseNumber}, ${s.city}`}\n${first ? "בהצלחה בשיעור הראשון! " : ""}אשלח תזכורת לפני. לביטול פשוט כתוב לי.`);
       if (st.notifyOnBooking) await alertInstructor(c.b, `שיעור חדש 📅 ${fullName(s)}: ${c.fmtLesson(r.lesson)}`);
       return;
     }
-    const all = await slotsOn(c.b, d.date, units, c.now);
+    const all = await slotsOn(c.b, d.date, units, c.now, d.moveFrom);
     const near = all.sort((a, b) => Math.abs(toMin(a) - toMin(d.time!)) - Math.abs(toMin(b) - toMin(d.time!))).slice(0, 6).sort();
     const closed = hoursFor(c.b, d.date).closedReason;
     if (near.length) {
@@ -345,7 +471,7 @@ async function booking(c: Ctx, s: Student, d: BookData): Promise<unknown> {
   }
 
   if (d.date) {
-    const all = await slotsOn(c.b, d.date, units, c.now);
+    const all = await slotsOn(c.b, d.date, units, c.now, d.moveFrom);
     const slots = fits(all);
     if (!slots.length) {
       const closed = hoursFor(c.b, d.date).closedReason;
@@ -354,17 +480,17 @@ async function booking(c: Ctx, s: Student, d: BookData): Promise<unknown> {
     }
     await setFlow(s, "booking", { ...d, units, time: null });
     const shown = slots.length > 9 ? spread(slots, 9) : slots;
-    return c.list(`השעות הפנויות ב${DAY_WORD(d.date, c.tz)}${partLabel} (${unitsLabel(units)}). בוחרים שעה והשיעור נקבע:`, "שעות פנויות", [
+    return c.list(`השעות הפנויות ב${DAY_WORD(d.date, c.tz)}${partLabel} (${unitsLabel(units)}). בוחרים שעה ${d.moveFrom ? "והשיעור יוזז" : "והשיעור נקבע"}:`, "שעות פנויות", [
       ...shown.map((t) => ({ id: `slot:${d.date}:${t}`, title: t })), { id: "act:other", title: "יום אחר" },
     ]);
   }
 
-  const days = (await openDays(c.b, units, c.now)).map((x) => ({ ...x, slots: fits(x.slots) })).filter((x) => x.slots.length);
+  const days = (await openDays(c.b, units, c.now, 30, d.moveFrom)).map((x) => ({ ...x, slots: fits(x.slots) })).filter((x) => x.slots.length);
   if (!days.length) { await setFlow(s, "idle"); return c.text(`אין כרגע מקום פנוי${partLabel} בשבועיים הקרובים 😕 כתבתי למורה, והוא יחזור אליך.`).then(() => alertInstructor(c.b, `${fullName(s)} מחפש שיעור${partLabel} ואין מקום פנוי בשבועיים הקרובים.`)); }
   const page = d.page ?? 0;
   const pageDays = days.slice(page * 8, page * 8 + 8);
   await setFlow(s, "booking", { ...d, units, date: null, time: null, page });
-  return c.list(`${d.browse ? "הימים עם מקום פנוי" : "באיזה יום נוח לך?"}${partLabel}:`, "ימים פנויים", [
+  return c.list(`${d.moveFrom ? "לאיזה יום להזיז?" : d.browse ? "הימים עם מקום פנוי" : "באיזה יום נוח לך?"}${partLabel}:`, "ימים פנויים", [
     ...pageDays.map((x) => ({ id: `day:${x.date}`, title: DAY_WORD(x.date, c.tz), description: `${x.slots.length} שעות פנויות, מ-${x.slots[0]}` })),
     ...(days.length > (page + 1) * 8 ? [{ id: "more:days", title: "עוד ימים" }] : []),
   ]);

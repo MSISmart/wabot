@@ -3,6 +3,7 @@ import { and, eq, gte, inArray, lt } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import type { Business, Contact, Lesson, Student } from "@/db/schema";
 import type { Inbound } from "@/engine/types";
+import { transcript } from "@/lib/llm";
 import { logEvent } from "@/lib/log";
 import { parseTime } from "@/lib/time";
 import { aiInstructorCommand, isHHMM, isISODate, type InstructorCmd } from "./ai";
@@ -25,7 +26,41 @@ const HELP = `הפקודות שלי (אפשר לכתוב חופשי, אני מב
 💬 שלח לדני: <הודעה> · שלח לכולם: <הודעה>
 ⚙️ מחיר 190 · עצור בוט · הפעל בוט`;
 
-type Pending = { cmd: InstructorCmd; at: number };
+/** Waiting for the instructor: a student pick (several name matches), a broadcast, or a yes/no on something the AI understood. */
+type Pending = { cmd: InstructorCmd; at: number; fromAI?: boolean; confirm?: boolean; studentId?: string };
+
+// Commands that change data or message students. When the AI (not a fixed command) understood them, he confirms first.
+const MUTATING = new Set(["approve", "reject", "block", "dayoff", "unblock", "book", "cancel", "no_show", "payment", "message", "price", "passed", "pause", "resume"]);
+
+function describe(c: Ctx, cmd: InstructorCmd, s?: Student): string | null {
+  const name = s ? fullName(s) : "";
+  const day = (d: string | null) => (isISODate(d) ? DAY_WORD(d, c.tz) : "");
+  switch (cmd.command) {
+    case "approve": return `לאשר את ${name}?`;
+    case "reject": return `לדחות את ${name}${cmd.text ? ` (סיבה: ${cmd.text})` : ""}?`;
+    case "block": return isHHMM(cmd.time) && isHHMM(cmd.time_to) ? `לחסום ${day(cmd.date) || "היום"} ${cmd.time}–${cmd.time_to}?` : `לחסום את כל ${day(cmd.date) || "היום"}?`;
+    case "dayoff": return `לחסום את כל ${day(cmd.date) || "היום"} (יום חופש)?`;
+    case "unblock": return `להסיר את החסימות ב${day(cmd.date) || "היום"}?`;
+    case "book": return isISODate(cmd.date) && isHHMM(cmd.time) ? `לקבוע ל${name} שיעור ב${day(cmd.date)} בשעה ${cmd.time}${cmd.units && cmd.units !== 100 ? ` (${cmd.units / 100} יחידות)` : ""}?` : null;
+    case "cancel": return `לבטל ל${name} את השיעור${isISODate(cmd.date) ? ` ב${day(cmd.date)}` : " הקרוב"}?`;
+    case "no_show": return `לסמן ש${name} לא הגיע לשיעור האחרון?`;
+    case "payment": return cmd.amount ? `לרשום תשלום של ${nis(cmd.amount)} מ${name}${cmd.method ? ` (${cmd.method})` : ""}?` : null;
+    case "message": return cmd.text ? `לשלוח ל${name}:\n"${cmd.text}"` : null;
+    case "price": return cmd.amount ? `לשנות את המחיר ל-${nis(cmd.amount)} ליחידה?` : null;
+    case "passed": return `לסמן ש${name} עבר טסט ולשלוח לו ברכה?`;
+    case "pause": return "להשהות את הבוט? תלמידים לא יקבלו תשובות אוטומטיות.";
+    case "resume": return "להפעיל את הבוט מחדש?";
+  }
+  return null;
+}
+
+/** Runs a command, or first asks "did I understand right?" when the AI parsed it and it changes something. */
+async function runOrConfirm(c: Ctx, cmd: InstructorCmd, s: Student | undefined, people: Student[], fromAI: boolean) {
+  const q = fromAI && MUTATING.has(cmd.command) ? describe(c, cmd, s) : null;
+  if (!q) return run(c, cmd, s ? [s] : [], people);
+  await setPending(c, { cmd, at: Date.now(), fromAI, confirm: true, studentId: s?.id });
+  return c.buttons(`הבנתי נכון? ${q}`, [{ id: "ok:yes", title: "כן" }, { id: "ok:no", title: "לא" }]);
+}
 
 async function setPending(c: Ctx, p: Pending | null) {
   const db = await getDb();
@@ -90,25 +125,38 @@ export async function handleInstructor(c: Ctx, inbs: Inbound[]) {
 
   if (reply?.startsWith("charge:")) return chargeDecision(c, reply);
   if (reply === "bc:yes" || reply === "bc:no") return broadcastConfirm(c, reply === "bc:yes");
+  const [conv] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, c.conv.id)).limit(1);
+  const pending = conv.state as unknown as Pending | null;
+  const fresh = !!pending && Date.now() - pending.at < 30 * 60_000;
   if (reply?.startsWith("pick:")) {
     const [, studentId] = reply.split(":");
-    const [conv] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, c.conv.id)).limit(1);
-    const p = conv.state as unknown as Pending | null;
     const s = people.find((x) => x.id === studentId);
     await setPending(c, null);
-    if (!p || !s) return c.text("הבקשה הזאת כבר לא פעילה. אפשר לכתוב את הפקודה שוב.");
-    return run(c, p.cmd, [s], people);
+    if (!pending || !s) return c.text("הבקשה הזאת כבר לא פעילה. אפשר לכתוב את הפקודה שוב.");
+    return runOrConfirm(c, pending.cmd, s, people, !!pending.fromAI);
+  }
+  // "did I understand right?" answered by a tap or a plain כן / לא
+  const yes = reply === "ok:yes" || (fresh && pending?.confirm && /^(כן|כן כן|נכון|יאללה|סבבה|אוקי|אוקיי|בדיוק|כ)$/.test(norm(text)));
+  const no = reply === "ok:no" || (fresh && pending?.confirm && /^(לא|ביטול|בטל|עזוב|טעות)$/.test(norm(text)));
+  if (yes || no) {
+    await setPending(c, null);
+    if (!pending?.confirm || !fresh) return c.text("הבקשה הזאת כבר לא פעילה. אפשר לכתוב אותה שוב.");
+    if (no) return c.text("בסדר, לא עשיתי כלום. אפשר לכתוב שוב במילים אחרות 🙂");
+    return run(c, pending.cmd, people.filter((p) => p.id === pending.studentId), people);
   }
 
   let cmd = staticCommand(text, c.now);
+  let fromAI = false;
   if (!cmd) {
-    cmd = await aiInstructorCommand(c.b, text, c.now);
-    if (cmd) await logEvent(c.b.id, "info", "ai_understood", `AI הבין פקודה: ${cmd.command}${cmd.student ? ` (${cmd.student})` : ""}`, { text: text.slice(0, 200) });
+    const history = await transcript(c.conv.id, { in: "מורה", out: "עוזר" }, 6);
+    cmd = await aiInstructorCommand(c.b, text, c.now, { students: people.map(fullName).filter(Boolean), history });
+    fromAI = !!cmd;
+    if (cmd) await logEvent(c.b.id, "info", "ai_understood", `AI הבין פקודה: ${cmd.command}${cmd.student ? ` (${cmd.student})` : ""}${cmd.amount ? ` ${cmd.amount}` : ""}`, { text: text.slice(0, 200) });
   }
-  if (!cmd || cmd.command === "unknown") return c.text(`לא הבנתי את הפקודה 🤔\n\n${HELP}`);
+  if (!cmd || cmd.command === "unknown") return c.text(cmd?.reply ? `${cmd.reply}\n\n(אפשר לכתוב "עזרה" לרשימת הדברים שאני יודע לעשות)` : `לא הבנתי את הפקודה 🤔\n\n${HELP}`);
 
   const needsStudent = ["approve", "reject", "book", "cancel", "no_show", "payment", "student", "message", "passed"].includes(cmd.command);
-  if (!needsStudent) return run(c, cmd, [], people);
+  if (!needsStudent) return runOrConfirm(c, cmd, undefined, people, fromAI);
 
   const pool = cmd.command === "approve" || cmd.command === "reject" ? people.filter((p) => p.status === "pending_approval").concat(people.filter((p) => p.status !== "pending_approval")) : people;
   const sp = splitName(cmd.student ?? "", cmd.command === "approve" || cmd.command === "reject" ? pool.filter((p) => p.status === "pending_approval").length ? pool.filter((p) => p.status === "pending_approval") : pool : pool);
@@ -124,10 +172,10 @@ export async function handleInstructor(c: Ctx, inbs: Inbound[]) {
     cmd.units = cmd.units ?? parseUnits(rest);
   }
   if (matches.length > 1) {
-    await setPending(c, { cmd, at: Date.now() });
+    await setPending(c, { cmd, at: Date.now(), fromAI });
     return c.list(`יש כמה תלמידים שמתאימים ל"${cmd.student}". למי התכוונת?`, "תלמידים", matches.slice(0, 10).map((s) => ({ id: `pick:${s.id}`, title: fullName(s).slice(0, 24), description: s.phone })));
   }
-  return run(c, cmd, matches, people);
+  return runOrConfirm(c, cmd, matches[0], people, fromAI);
 }
 
 // ---------- commands ----------

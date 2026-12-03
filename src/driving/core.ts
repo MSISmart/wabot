@@ -143,16 +143,16 @@ export function freeSlots(b: Business, dateISO: string, units: number, busy: Bus
   return [...out].sort();
 }
 
-export async function slotsOn(b: Business, dateISO: string, units: number, now: DateTime = nowIn(b)) {
+export async function slotsOn(b: Business, dateISO: string, units: number, now: DateTime = nowIn(b), exceptLessonId?: string) {
   const day = DateTime.fromISO(dateISO, { zone: b.timezone });
-  const busy = await busyBetween(b, day.startOf("day").toJSDate(), day.endOf("day").toJSDate());
+  const busy = await busyBetween(b, day.startOf("day").toJSDate(), day.endOf("day").toJSDate(), exceptLessonId);
   return freeSlots(b, dateISO, units, busy, now);
 }
 
 /** Next days with free time, for "when are you free?". */
-export async function openDays(b: Business, units: number, now: DateTime = nowIn(b), limit = 30) {
+export async function openDays(b: Business, units: number, now: DateTime = nowIn(b), limit = 30, exceptLessonId?: string) {
   const st = settingsOf(b);
-  const busy = await busyBetween(b, now.toJSDate(), now.plus({ days: st.maxDaysAhead + 1 }).toJSDate());
+  const busy = await busyBetween(b, now.toJSDate(), now.plus({ days: st.maxDaysAhead + 1 }).toJSDate(), exceptLessonId);
   const days: { date: string; slots: string[] }[] = [];
   for (let i = 0; i <= st.maxDaysAhead && days.length < limit; i++) {
     const date = now.plus({ days: i }).toISODate()!;
@@ -166,13 +166,13 @@ export async function openDays(b: Business, units: number, now: DateTime = nowIn
 export type BookResult = { ok: true; lesson: Lesson } | { ok: false; reason: "taken" | "rules"; message: string };
 
 /** Student-side rules that sit on top of free time. Instructors bypass them. */
-export async function studentRuleCheck(b: Business, student: Student, dateISO: string): Promise<string | null> {
+export async function studentRuleCheck(b: Business, student: Student, dateISO: string, exceptLessonId?: string): Promise<string | null> {
   const st = settingsOf(b);
   const db = await getDb();
   if (student.status !== "active") return "notActive";
   const future = await db.select({ id: schema.lessons.id, s: schema.lessons.startAt }).from(schema.lessons).where(and(
     eq(schema.lessons.studentId, student.id), eq(schema.lessons.status, "booked"), gt(schema.lessons.startAt, new Date()),
-  ));
+  )).then((rows) => rows.filter((r) => r.id !== exceptLessonId));
   if (st.maxFutureLessons > 0 && future.length >= st.maxFutureLessons) return `max:${st.maxFutureLessons}`;
   const sameDay = future.filter((l) => DateTime.fromJSDate(l.s, { zone: b.timezone }).toISODate() === dateISO).length;
   if (st.maxLessonsPerDay > 0 && sameDay >= st.maxLessonsPerDay) return `day:${st.maxLessonsPerDay}`;
@@ -186,6 +186,8 @@ export async function studentRuleCheck(b: Business, student: Student, dateISO: s
 export async function bookLesson(b: Business, input: {
   student: Student; dateISO: string; time: string; units: number; source: Lesson["source"];
   kind?: Lesson["kind"]; fixedPrice?: number | null; pickup?: string; ignoreHours?: boolean; now?: DateTime;
+  /** Moving a lesson: this lesson is cancelled in the same transaction, and its time counts as free. */
+  replaces?: string;
 }): Promise<BookResult> {
   const db = await getDb();
   const st = settingsOf(b);
@@ -194,7 +196,7 @@ export async function bookLesson(b: Business, input: {
   return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${b.id}))`);
     // Read inside the same transaction: the embedded database serializes transactions.
-    const busy = await busyBetween(b, start.startOf("day").toJSDate(), start.endOf("day").toJSDate(), undefined, tx);
+    const busy = await busyBetween(b, start.startOf("day").toJSDate(), start.endOf("day").toJSDate(), input.replaces, tx);
     const clash = busy.some((x) => start.toMillis() < x.e && end.toMillis() > x.s);
     if (clash) return { ok: false as const, reason: "taken" as const, message: "השעה הזאת כבר תפוסה" };
     if (!input.ignoreHours) {
@@ -206,6 +208,10 @@ export async function bookLesson(b: Business, input: {
       units: input.units, pricePerUnit: st.unitPrice, fixedPrice: input.fixedPrice ?? null,
       pickup: input.pickup ?? input.student.pickup ?? "", source: input.source,
     }).returning();
+    if (input.replaces) {
+      await tx.update(schema.lessons).set({ status: "cancelled", cancelledAt: new Date(), cancelledBy: "student", notes: "הוזז למועד אחר" })
+        .where(and(eq(schema.lessons.id, input.replaces), eq(schema.lessons.studentId, input.student.id), eq(schema.lessons.status, "booked")));
+    }
     return { ok: true as const, lesson };
   });
 }

@@ -149,7 +149,7 @@ export const webhookEvents = pgTable("webhook_events", {
 });
 
 // ---------- driving school ----------
-export type FlowState = { flow: "idle" | "registering" | "booking" | "cancelling" | "confirm"; data: Record<string, unknown>; at: number };
+export type FlowState = { flow: "idle" | "registering" | "booking" | "cancelling" | "moving" | "confirm"; data: Record<string, unknown>; at: number };
 
 export const students = pgTable("students", {
   id: id(),

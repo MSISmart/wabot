@@ -7,7 +7,8 @@ import {
 import { Flash, PageHead } from "@/components/flash";
 import { CopyField, Submit } from "@/components/ui";
 import { kapsoConfigured } from "@/engine/kapso";
-import { aiConfigured, aiModel } from "@/engine/ai";
+import { aiConfigured } from "@/engine/ai";
+import { currentModel } from "@/lib/llm";
 import { DrivingSettings } from "@/components/driving-settings";
 import { requireBusiness } from "@/lib/auth";
 import { appUrl } from "@/lib/defaults";
@@ -108,7 +109,7 @@ export default async function Settings({ params, searchParams }: { params: Promi
           <label className="flex items-start gap-2 sm:col-span-2">
             <input type="checkbox" name="aiEnabled" defaultChecked={st.aiEnabled} className="mt-1" />
             <span>להבין הודעות חופשיות בעזרת AI
-              <span className="hint block">למשל "אפשר תור מחר אחרי 5?". ה-AI רק מבין את הבקשה. את התור קובעת תמיד הלוגיקה הרגילה, מול השעות הפנויות באמת.{aiReady ? ` מודל: ${aiModel()}.` : " כרגע לא פעיל: חסר OPENAI_API_KEY במשתני הסביבה."} כל מה שה-AI הבין נרשם ביומן האירועים.</span></span>
+              <span className="hint block">למשל "אפשר תור מחר אחרי 5?". ה-AI רק מבין את הבקשה. את התור קובעת תמיד הלוגיקה הרגילה, מול השעות הפנויות באמת.{aiReady ? ` מודל: ${currentModel()}.` : " כרגע לא פעיל: חסר OPENAI_API_KEY במשתני הסביבה."} כל מה שה-AI הבין נרשם ביומן האירועים.</span></span>
           </label>
           <div><Submit>שמירת ההגדרות</Submit></div>
         </form>
