@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import { DateTime } from "luxon";
-import { asc, desc, eq } from "drizzle-orm";
+import { asc, desc, eq, sql } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import { processInbound } from "@/engine/engine";
 import { runDueJobs } from "@/engine/jobs";
@@ -263,6 +263,33 @@ describe("reminders", () => {
     m = await tap(w, `appt:ok:${appt.id}`, DateTime.now().setZone("Asia/Jerusalem"));
     expect(m.text).toContain("נתראה");
     expect((await appts()).find((x) => x.id === appt.id)!.status).toBe("confirmed");
+  });
+
+  it("two people booked together get one reminder for both, and its buttons answer for both", async () => {
+    const w = newUser();
+    let m = await say(w, "תספורת גבר לי ולבן שלי ביום חמישי ב-10");
+    m = await say(w, "רועי ואלמוג");
+    expect(m.text).toContain("רועי");
+    await tap(w, "ok:yes");
+    const db = await getDb();
+    const pair = (await appts()).filter((x) => x.customerName === "רועי" || x.customerName === "אלמוג").sort((a, b) => +a.startAt - +b.startAt);
+    expect(pair.length).toBe(2);
+    const start = new Date(Date.now() + 3 * 3600_000);
+    const len = pair[0].endAt.getTime() - pair[0].startAt.getTime();
+    await db.update(schema.appointments).set({ startAt: start, endAt: new Date(start.getTime() + len) }).where(eq(schema.appointments.id, pair[0].id));
+    await db.update(schema.appointments).set({ startAt: new Date(start.getTime() + len), endAt: new Date(start.getTime() + 2 * len) }).where(eq(schema.appointments.id, pair[1].id));
+    for (const a of pair) await db.update(schema.jobs).set({ runAt: new Date(Date.now() - 1000) }).where(sql`${schema.jobs.payload}->>'appointmentId' = ${a.id}`);
+    const before = (await outbox(w)).out.length;
+    await runDueJobs();
+    const { out } = await outbox(w);
+    expect(out.length).toBe(before + 1); // one message for both
+    m = out.at(-1)!;
+    expect(m.text).toContain("רועי");
+    expect(m.text).toContain("אלמוג");
+    expect(rows(m)).toEqual([`appt:ok:${pair[0].id}`, `appt:no:${pair[0].id}`]);
+    m = await tap(w, `appt:no:${pair[0].id}`, DateTime.now().setZone("Asia/Jerusalem"));
+    expect(m.text).toContain("שני התורים בוטלו");
+    expect((await appts()).filter((x) => pair.some((p) => p.id === x.id)).every((x) => x.status === "cancelled")).toBe(true);
   });
 });
 

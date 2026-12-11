@@ -1,5 +1,5 @@
 import { DateTime } from "luxon";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import type { Appointment, Business } from "@/db/schema";
 import { logEvent } from "@/lib/log";
@@ -29,7 +29,7 @@ export async function scheduleReminder(business: Business, appt: Appointment, no
   });
 }
 
-export async function cancelAppointment(business: Business, appointmentId: string, by: "customer" | "business" | "moved") {
+export async function cancelAppointment(business: Business, appointmentId: string, by: "customer" | "business" | "moved", notify = true) {
   const db = await getDb();
   const [appt] = await db.update(schema.appointments).set({ status: "cancelled" })
     .where(and(eq(schema.appointments.id, appointmentId), eq(schema.appointments.businessId, business.id)))
@@ -37,12 +37,32 @@ export async function cancelAppointment(business: Business, appointmentId: strin
   if (!appt) return null;
   await db.update(schema.jobs).set({ status: "cancelled" })
     .where(and(eq(schema.jobs.status, "pending"), sql`${schema.jobs.payload}->>'appointmentId' = ${appointmentId}`));
-  if (by === "customer") {
+  // the other appointment of a pair booked together now stands alone
+  const partner = await partnerOf(appt);
+  for (const p of [partner.prev, partner.next]) {
+    if (p && p.notes.startsWith("ביחד עם")) await db.update(schema.appointments).set({ notes: "" }).where(eq(schema.appointments.id, p.id));
+  }
+  if (by === "customer" && notify) {
     await notifyOwner(business, `תור בוטל ❌\n${appt.customerName} (${appt.customerPhone})\n${appt.serviceName}, ${fmtDateTime(appt.startAt, business.timezone)}`);
   } else if (by === "business") {
     await logEvent(business.id, "info", "appointment_cancelled", `תור בוטל מהפאנל: ${appt.customerName}, ${fmtDateTime(appt.startAt, business.timezone)}`);
   }
   return appt;
+}
+
+/** Active appointments of the same customer right before and right after this one: two people booked together. */
+export async function partnerOf(appt: Appointment) {
+  const db = await getDb();
+  if (!appt.contactId) return {};
+  const near = await db.select().from(schema.appointments).where(and(
+    eq(schema.appointments.businessId, appt.businessId), eq(schema.appointments.contactId, appt.contactId),
+    inArray(schema.appointments.status, ["booked", "confirmed"]),
+    or(eq(schema.appointments.startAt, appt.endAt), eq(schema.appointments.endAt, appt.startAt)),
+  ));
+  return {
+    prev: near.find((x) => x.id !== appt.id && x.endAt.getTime() === appt.startAt.getTime()),
+    next: near.find((x) => x.id !== appt.id && x.startAt.getTime() === appt.endAt.getTime()),
+  };
 }
 
 export const nowIn = (business: Business) => DateTime.now().setZone(business.timezone);

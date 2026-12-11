@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, lt, lte } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import { logEvent } from "@/lib/log";
 import { fmtDay, fmtTime, isoDate } from "@/lib/time";
+import { partnerOf } from "./bookings";
 import { deliver } from "./deliver";
 
 const WINDOW_MS = 24 * 3600_000;
@@ -17,14 +18,19 @@ async function sendReminder(appointmentId: string) {
 
   const tz = business.timezone;
   const day = fmtDay(isoDate(appt.startAt, tz), tz), time = fmtTime(appt.startAt, tz);
-  const text = `היי ${appt.customerName || ""} 👋 תזכורת לתור ב${business.name}:\n${appt.serviceName}, ${day} בשעה ${time}.\nמגיעים?`;
   const windowOpen = contact.waId.startsWith("sim-")
     || (conversation.lastInboundAt && Date.now() - conversation.lastInboundAt.getTime() < WINDOW_MS);
+  // two people booked back to back get one reminder, sent with the first appointment's
+  const { prev, next } = await partnerOf(appt);
+  if (prev && windowOpen) return;
+  const text = next
+    ? `היי ${appt.customerName || ""} 👋 תזכורת לתורים ב${business.name}, ${day}:\n${time} ${appt.customerName}, ${appt.serviceName}\n${fmtTime(next.startAt, tz)} ${next.customerName}, ${next.serviceName}\nמגיעים? אם רק אחד מכם מגיע, אפשר לכתוב לי.`
+    : `היי ${appt.customerName || ""} 👋 תזכורת לתור ב${business.name}:\n${appt.serviceName}, ${day} בשעה ${time}.\nמגיעים?`;
 
   if (windowOpen) {
     const r = await deliver(business, conversation, contact, {
       type: "buttons", text,
-      buttons: [{ id: `appt:ok:${appt.id}`, title: "מגיע/ה ✅" }, { id: `appt:no:${appt.id}`, title: "ביטול התור" }],
+      buttons: [{ id: `appt:ok:${appt.id}`, title: next ? "מגיעים ✅" : "מגיע/ה ✅" }, { id: `appt:no:${appt.id}`, title: next ? "ביטול שני התורים" : "ביטול התור" }],
     }, "system");
     if (!r.ok) throw new Error(r.error ?? "send failed");
   } else if (business.settings.reminderTemplate) {

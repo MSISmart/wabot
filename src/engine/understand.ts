@@ -77,11 +77,53 @@ export function matchService(text: string, services: Service[]): Service | null 
   return t.length >= 2 ? services.find((s) => clean(s.name).toLowerCase() === t) ?? null : null;
 }
 
+/** People a customer may bring along, as written after "ל"/"ו": the second appointment is for them. */
+const KIN = "בן|בת|ילד|ילדה|ילדים|אבא|אמא|אח|אחות|חבר|חברה|בעלי|אשתי|בן הזוג|בת הזוג|שותף|שותפה|סבא|סבתא";
+/** "לי ולבן שלי", "לשנינו", "אני והחבר שלי", "שני תורים": one booking for two people, back to back. */
+export const TWO_RE = new RegExp(`(^|\\s)(ב|ש)?לי ו(גם )?ל(?!א(\\s|$))|לשנינו|לשתינו|לשניים|לשניהם|לשתיהן|לשני אנשים|לשתי אנשים|שני תורים|2 תורים|תור זוגי|תורים צמודים|תורים ברצף|גם ל(ה)?(${KIN})(?=\\s|$)|אני ו(ה)?(${KIN})(?=\\s|$)|(יחד|ביחד) עם (ה)?(${KIN})(?=\\s|$)|(^|\\s)(ה)?(${KIN}) שלי (גם|איתי)|for (the )?two of us|for two`);
+/** "ולבן שלי צבע", "לשני זה תספורת": said about the second person's appointment */
+export const FOR_OTHER_RE = new RegExp(`(^|\\s)(ו|גם )?ל(ה)?(${KIN})(?=\\s|$)|לתור השני|בתור השני`);
+/** Three people or more: the bot books up to two back-to-back appointments */
+export const MANY_RE = /לשלושה|לשלושתנו|לשלושתם|לכולנו|לכל המשפחה|שלושה תורים|3 תורים|ארבעה תורים|4 תורים|לארבעה|ולשני הילדים|ולשלושת|ולשתי הבנות|ולשני הבנים/;
+/** "רק לי", "רק תור אחד": back to one appointment */
+export const ONE_RE = /רק (לי|אחד|אחת|תור אחד|בשבילי)|תור אחד בלבד|בלי (ה)?(בן|בת|ילד|ילדה|חבר|חברה|בעלי|אשתי)/;
+/** What the second person is, as the bot says it back: "הבן שלך", "בעלך". */
+export function readWho(text: string): string | undefined {
+  const m = clean(text).match(new RegExp(`(?:^|\\s)(?:וגם |ו|גם |עם |אני ו)(?:ל)?(?:ה)?(${KIN})(?=\\s|$)`));
+  const m2 = m ?? clean(text).match(new RegExp(`(?:^|\\s)(?:ה)?(${KIN}) שלי`));
+  if (!m2) return undefined;
+  const k = m2[1];
+  if (k === "בעלי") return "בעלך";
+  if (k === "אשתי") return "אשתך";
+  if (k === "ילדים") return undefined;
+  if (/^(אבא|אמא|סבא|סבתא)$/.test(k)) return `${k} שלך`;
+  return `ה${k} שלך`;
+}
+
+/** Every service the text names, in the order they are written: "לי תספורת ולבן שלי צבע". */
+export function matchServices(text: string, services: Service[]): Service[] {
+  const ws = words(text);
+  const found: { s: Service; keys: string[]; at: number }[] = [];
+  for (const s of services) {
+    const keys = words(s.name.replace(/[+&]/g, " ")).filter((k) => k.length >= 2 && k !== "עם");
+    if (!keys.length || !keys.every((k) => hasWord(ws, k))) continue;
+    const pos = keys.map((k) => ws.findIndex((w) => variants(w).includes(k)));
+    found.push({ s, keys, at: Math.max(...pos) });
+  }
+  const count = (k: string) => ws.filter((w) => variants(w).includes(k)).length;
+  // "תספורת + זקן" also contains "תספורת": the short one counts only when its words are written again
+  const kept = found.filter((f) => !found.some((g) => g !== f && g.keys.length > f.keys.length && f.keys.every((k) => g.keys.includes(k)) && f.keys.some((k) => count(k) < 2)));
+  return kept.sort((a, b) => a.at - b.at).map((f) => f.s);
+}
+
 export type Wish = {
   serviceId?: string; date?: string; time?: string; part?: Part; soon?: boolean; after?: string; before?: string;
   /** "בסביבות 11": close to this time, not exactly */ approx?: boolean;
   /** "שבוע הבא": the first day of that week */ week?: string;
   later?: boolean; earlier?: boolean;
+  /** booking for two people back to back; who the second one is; a second service when each wants another */
+  two?: boolean; one?: boolean; many?: boolean; who?: string; serviceId2?: string;
+  /** "ולבן שלי צבע": a service said for the second person */ forOther?: boolean;
 };
 
 /**
@@ -118,6 +160,17 @@ export function readWish(text: string, services: Service[], now: DateTime, bareN
   }
   const part = parsePart(text);
   if (part && !w.time && !w.after && !w.before) w.part = part;
+  if (MANY_RE.test(t)) w.many = true;
+  // "לי תספורת ולבן שלי צבע": me, and someone else further on in the sentence
+  const meAndOther = /(^|\s)(גם )?לי(\s|$)|(^|\s)אני\s/.test(t) && new RegExp(`(^|\\s)(וגם |ו)ל(ה)?(${KIN})(?=\\s|$)`).test(t);
+  if (TWO_RE.test(t) || meAndOther || w.many) {
+    w.two = true;
+    const who = readWho(text);
+    if (who) w.who = who;
+    const list = matchServices(text, services);
+    if (list.length >= 2) { w.serviceId = list[0].id; w.serviceId2 = list[1].id; }
+  } else if (ONE_RE.test(t)) w.one = true;
+  if (w.serviceId && !w.serviceId2 && FOR_OTHER_RE.test(t)) w.forOther = true;
   if (SOONEST_RE.test(t)) { w.soon = true; if (/עכשיו|כרגע|(^|\s)now($|\s)/i.test(t) && !w.date) w.date = now.toISODate()!; }
   else if (LATER_RE.test(t)) w.later = true;
   else if (EARLIER_RE.test(t)) w.earlier = true;

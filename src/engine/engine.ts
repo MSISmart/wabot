@@ -8,12 +8,12 @@ import { logEvent } from "@/lib/log";
 import { dayIndex, fmtDay, fmtTime, isoDate, relativeDayLabel } from "@/lib/time";
 import { aiAvailable, aiInterpret } from "./ai";
 import { getOpenDays, getSlots, slotToDates } from "./availability";
-import { cancelAppointment, notifyOwner, scheduleReminder } from "./bookings";
+import { cancelAppointment, notifyOwner, partnerOf, scheduleReminder } from "./bookings";
 import { deliver } from "./deliver";
 import type { ConvState, Inbound, OutMsg, Step, StepType } from "./types";
 import {
-  BOOK_RE, CANCEL_RE, MORE_RE, MOVE_RE, NO_RE, OTHER_DAY_RE, PARTS, PART_HE, PRICE_RE, andList, durationText, inPart, isPart, matchService,
-  nearest, orList, readWish, say, toMin, wishSaysWhen, type Wish,
+  BOOK_RE, CANCEL_RE, MORE_RE, MOVE_RE, NO_RE, OTHER_DAY_RE, PARTS, PART_HE, PRICE_RE, andList, durationText, inPart, isPart,
+  matchService, matchServices, nearest, orList, readWish, say, toMin, wishSaysWhen, type Wish,
 } from "./understand";
 
 const SESSION_MS = 2 * 3600_000;
@@ -32,6 +32,14 @@ function cleanName(v: string) {
   return v.replace(/^(היי|שלום)[,\s]+/, "").replace(/^(קוראים לי|שמי|השם שלי( הוא)?|השם( הוא)?|אני|זה|על (ה)?שם|תרשום|תרשמי|תרשמו|לרשום על|רשום על)\s+/, "")
     .replace(/[\s,]*\+?\d[\d\s-]{7,}$/, "").replace(/[.!]+$/, "").trim();
 }
+/** "איתמר ויוסי", "איתמר כהן, יוסי כהן": the names of two people, or one name when there is only one */
+function splitNames(v: string): string[] {
+  const parts = cleanName(v).split(/\s*[,\n]\s*|\s+ו-?(?=[\u05d0-\u05ea]{2})|\s+and\s+/i).map((x) => cleanName(x)).filter(Boolean);
+  return parts.length === 2 && parts.every((x) => x.length >= 2 && x.split(/\s+/).length <= 3) ? parts : [cleanName(v)];
+}
+const hm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+/** Anything in a sentence that changes the booking: a service, a time, or who it is for */
+const changes = (w: Wish) => !!(w.serviceId || wishSaysWhen(w) || w.two || w.one);
 const norm = (s: string) => s.trim().toLowerCase().replace(/[!?.,"'״׳]/g, "");
 
 type EnterResult = { wait: true } | { next?: string };
@@ -72,6 +80,20 @@ export class Run {
   step(id?: string) { return this.automation.definition.steps.find((s) => s.id === id); }
   firstOf(type: StepType) { return this.automation.definition.steps.find((s) => s.type === type)?.id; }
   service() { return this.services.find((s) => s.id === this.state?.vars.serviceId); }
+  /** Two people booking together, back to back: the second one's service (the same, unless they said otherwise). */
+  service2() {
+    const v = this.state?.vars;
+    if (!v?._two) return undefined;
+    return this.services.find((s) => s.id === v._svc2) ?? this.service();
+  }
+  /** Minutes the booking takes: one appointment, or two back to back. */
+  dur() { return (this.service()?.durationMin ?? 0) + (this.service2()?.durationMin ?? 0); }
+  /** "תספורת לוקח חצי שעה", "שני תורים ברצף לוקחים שעה" */
+  lenSay(d = this.dur()) { return this.state?.vars._two ? `שני תורים ברצף לוקחים ${durationText(d)}` : `${this.service()?.name ?? "התור"} לוקח ${durationText(d)}`; }
+  /** When the second appointment of two starts. */
+  second(t: string) { return hm(toMin(t) + (this.service()?.durationMin ?? 0)); }
+  /** "לבן שלך", "לבעלך", or "" when the bot does not know who the second person is */
+  whoTo() { const w = this.state?.vars._who2; return w ? `ל${w.replace(/^ה/, "")}` : ""; }
   /**
    * The day as it sits in a sentence: "היום", "מחר (יום ראשון 13/12)", "ביום שני 14/12". Never "מחרתיים": people
    * should not have to count days, so anything past tomorrow is said by its name and date.
@@ -120,8 +142,7 @@ export class Run {
     if (!inRange) return `${day} אנחנו פתוחים ${this.hoursSay(iso)} 🙂`;
     if (m + dur > toMin(inRange[1])) {
       const last = toMin(inRange[1]) - dur;
-      const hhmm = `${String(Math.floor(last / 60)).padStart(2, "0")}:${String(last % 60).padStart(2, "0")}`;
-      return `${this.service()?.name ?? "התור"} לוקח ${durationText(dur)} ואנחנו סוגרים ב-${say(inRange[1])}, אז הכי מאוחר להתחיל ב-${say(hhmm)}.`;
+      return `${this.lenSay(dur)} ואנחנו סוגרים ב-${say(inRange[1])}, אז הכי מאוחר להתחיל ב-${say(hm(last))}.`;
     }
     return `${say(time)} ${day} כבר תפוס.`;
   }
@@ -264,18 +285,35 @@ export class Run {
   }
 
   /** Moving a booked appointment: the booking flow again, with the same service and name, and the old one is cancelled at the end. */
-  async startMove(apptId: string): Promise<string | undefined> {
-    const a = (await this.upcoming()).find((x) => x.id === apptId);
-    if (!a) return undefined;
+  async startMove(ids: string[]): Promise<string | undefined> {
+    const list = await this.upcoming();
+    const appts = ids.map((id) => list.find((x) => x.id === id)).filter((x) => !!x);
+    if (!appts.length) return undefined;
+    const [a, b] = appts;
     const v = this.vars;
     this.clearBooking(true);
-    v._move = a.id;
+    v._move = appts.map((x) => x.id).join(",");
     if (this.services.some((s) => s.id === a.serviceId)) v.serviceId = a.serviceId!;
     if (a.customerName) { v.name = a.customerName; v._named = "1"; }
+    if (b) {
+      v._two = "1";
+      if (this.services.some((s) => s.id === b.serviceId)) v._svc2 = b.serviceId!;
+      if (b.customerName) v.name2 = b.customerName;
+    }
     const d = isoDate(a.startAt, this.tz), rel = relativeDayLabel(d, this.now);
     const from = rel === "היום" ? "מהיום" : rel === "מחר" ? `ממחר (${fmtDay(d, this.tz)})` : `מ${fmtDay(d, this.tz)}`;
-    this.say(`בטח 🙂 נזיז את התור שלך ${from} ב-${say(fmtTime(a.startAt, this.tz))}.`);
+    this.say(b ? `בטח 🙂 נזיז את שני התורים שלכם ${from} ב-${say(fmtTime(a.startAt, this.tz))} וב-${say(fmtTime(b.startAt, this.tz))}.`
+      : `בטח 🙂 נזיז את התור שלך ${from} ב-${say(fmtTime(a.startAt, this.tz))}.`);
     return this.firstOf("pick_service");
+  }
+
+  /** Appointments of this customer that sit back to back: booked together for two people. */
+  pairs<T extends { startAt: Date; endAt: Date }>(list: T[]): [T, T][] {
+    const out: [T, T][] = [];
+    for (let i = 0; i + 1 < list.length; i++) {
+      if (list[i].endAt.getTime() === list[i + 1].startAt.getTime()) { out.push([list[i], list[i + 1]]); i++; }
+    }
+    return out;
   }
 
   /** understandFreeText, plus moving an appointment (which needs the customer's booked appointments). */
@@ -297,7 +335,7 @@ export class Run {
       }
       if (list.length > 1) { this.vars._mode = "move"; return target("my_appointments"); }
       if (!target("pick_service")) return undefined;
-      const go = await this.startMove(list[0].id);
+      const go = await this.startMove([list[0].id]);
       const w = readWish(text, this.services, this.now);
       delete w.serviceId;
       this.applyWish(w);
@@ -322,7 +360,7 @@ export class Run {
     };
     if (CANCEL_RE.test(t) || /התורים שלי|התור שלי|מתי התור|מתי יש לי תור/.test(t)) return target("my_appointments");
     const w = readWish(text, this.services, this.now);
-    if (!w.serviceId && !wishSaysWhen(w) && !BOOK_RE.test(t)) return undefined;
+    if (!w.serviceId && !wishSaysWhen(w) && !w.two && !BOOK_RE.test(t)) return undefined;
     // "מתי אתם פתוחים מחר?" is a question about the business, not a booking ("יש לכם משהו בשבת?" is one)
     if (QUESTION_START.test(t) && !w.serviceId && !BOOK_RE.test(t) && !(wishSaysWhen(w) && /^(יש|מה יש|אפשר)/.test(t))) return undefined;
     const go = target("pick_service");
@@ -384,6 +422,21 @@ export class Run {
    */
   applyWish(w: Wish) {
     const v = this.vars;
+    if (w.two) {
+      if (w.many && !v._many) { v._many = "1"; this.say("בוואטסאפ אני יכול לקבוע עד שני תורים ברצף 🙂 אקבע לכם שניים, ולעוד אנשים אפשר לכתוב \"נציג\" ונסדר."); }
+      v._two = "1";
+      if (w.who) v._who2 = w.who;
+      if (w.serviceId2) { v.serviceId = w.serviceId!; v._svc2 = w.serviceId2; w = { ...w, serviceId: undefined }; }
+    } else if (w.one && v._two) {
+      for (const k of ["_two", "_svc2", "_who2", "name2", "_askName2", "_pairTold"]) delete v[k];
+      this.say("בסדר, רק תור אחד 👍");
+    }
+    // "ולבן שלי צבע": the second person's service, not a change of the first one
+    if (w.serviceId && v._two && v.serviceId && !w.serviceId2 && w.forOther) {
+      if (w.serviceId !== this.service2()?.id) this.say(`בסדר, ${this.whoTo() || "לתור השני"} ${this.services.find((s) => s.id === w.serviceId)?.name ?? ""} 👍`);
+      v._svc2 = w.serviceId;
+      w = { ...w, serviceId: undefined };
+    }
     if (w.serviceId && w.serviceId !== v.serviceId) {
       if (v.serviceId) this.say(`בסדר, ${this.services.find((s) => s.id === w.serviceId)?.name ?? ""} 👍`);
       v.serviceId = w.serviceId; // a chosen time stays: the time step checks it fits the new service's length
@@ -478,6 +531,7 @@ export class Run {
         part: (isPart(r.part) ? r.part : undefined) ?? stat.part,
         soon: !!r.soonest || stat.soon,
         later: stat.later, earlier: stat.earlier,
+        two: stat.two, one: stat.one, many: stat.many, who: stat.who, serviceId2: stat.serviceId2, forOther: stat.forOther,
       };
       if ((w.after || w.before) && w.part) delete w.part;
       this.applyWish(w);
@@ -525,6 +579,7 @@ export class Run {
       }
 
       case "ask":
+        if (step.validate === "name" && step.saveAs === "name" && this.vars._two) return this.askNames(step);
         // the name was already given in this booking (the customer only changed the time): don't ask it twice
         if (step.validate === "name" && this.vars._named && this.vars[step.saveAs]) return { next: step.next };
         // a returning customer who booked before under this name: not asked again (the summary shows it, and it can be changed)
@@ -564,9 +619,15 @@ export class Run {
           }
         }
         const v0 = this.vars;
-        const known = !!(v0.date || v0.time || v0._part || v0._soon || v0._after || v0._before || v0._from);
+        const known = !!(v0.date || v0.time || v0._part || v0._soon || v0._after || v0._before || v0._from || v0._two);
+        // an example with two services whose names do not overlap ("תספורת וצבע")
+        const ex = this.services.flatMap((a) => this.services.map((b) => [a, b] as const))
+          .find(([a, b]) => a !== b && !a.name.includes(b.name) && !b.name.includes(a.name));
+        const ask = v0._two
+          ? `לאיזה שירות לקבוע לשניכם?${ex ? ` אם כל אחד רוצה משהו אחר, אפשר לכתוב לי, למשל "${ex[0].name} ו${ex[1].name}".` : ""}`
+          : this.render(step.text);
         await this.send({
-          type: "list", text: `${known && !this.pending.length ? "בשמחה 🙂 " : ""}${this.render(step.text)}`, button: "שירותים",
+          type: "list", text: `${known && !this.pending.length ? "בשמחה 🙂 " : ""}${ask}`, button: "שירותים",
           rows: this.services.slice(0, 10).map((s) => ({
             id: `svc:${s.id}`, title: s.name,
             description: `${durationText(s.durationMin)}${s.price != null ? ` · ${s.price} ₪` : ""}`,
@@ -578,7 +639,7 @@ export class Run {
       case "pick_day": {
         const svc = this.service();
         if (!svc) return { next: this.firstOf("pick_service") };
-        let days = await getOpenDays(this.business, svc.durationMin, this.now);
+        let days = await getOpenDays(this.business, this.dur(), this.now);
         const v = this.vars;
         let wanted: string | undefined = v._wanted;
         delete v._wanted;
@@ -633,7 +694,7 @@ export class Run {
         const svc = this.service();
         const v = this.vars;
         if (!svc || !v.date) return { next: this.firstOf(svc ? "pick_day" : "pick_service") };
-        const slots = await getSlots(this.business, svc.durationMin, v.date, this.now);
+        const slots = await getSlots(this.business, this.dur(), v.date, this.now);
         if (!slots.length) {
           this.say(this.dayProblem(v.date) ?? `${this.bDay(v.date)} כבר אין שעות פנויות 😕`);
           const keep = v.date;
@@ -645,24 +706,24 @@ export class Run {
         // an exact time: book it if free, otherwise offer the closest ones, like a person would
         if (v.time) {
           if (slots.includes(v.time) && !v._approx) {
-            if (this.step(step.next)?.type === "ask" && !v._named) this.say(`מעולה, ${dayText} ב-${say(v.time)} 👌`);
+            if (this.step(step.next)?.type === "ask" && !v._named) this.say(`מעולה, ${dayText} ב-${say(v.time)}${v._two ? ` וב-${say(this.second(v.time))}` : ""} 👌`);
             return { next: step.next };
           }
           const near = nearest(slots, v.time);
           const grid = Math.max(5, this.business.settings.slotMinutes);
           const offGrid = !this.hoursOf(v.date).some(([a]) => (toMin(v.time) - toMin(a)) % grid === 0);
-          if (v._approx || (offGrid && !slots.includes(v.time) && !/עבר|מאוחר מדי/.test(this.timeProblem(v.date, v.time, svc.durationMin)))) {
+          if (v._approx || (offGrid && !slots.includes(v.time) && !/עבר|מאוחר מדי/.test(this.timeProblem(v.date, v.time, this.dur())))) {
             delete v._approx;
             const time = v.time;
             delete v.time;
             return this.offer(near, `בסביבות ${say(time)} ${dayText} יש לי ${orList(near)}. מה מתאים לך?`);
           }
           // free for a short visit but not for this one: say it is the length, not that the time is taken
-          const short = svc.durationMin > this.business.settings.slotMinutes
+          const short = this.dur() > this.business.settings.slotMinutes
             && (await getSlots(this.business, this.business.settings.slotMinutes, v.date, this.now)).includes(v.time);
-          const why = short && /תפוס/.test(this.timeProblem(v.date, v.time, svc.durationMin))
-            ? `${svc.name} לוקח ${durationText(svc.durationMin)}, ו${dayText} מ-${say(v.time)} אין רצף פנוי כזה.`
-            : this.timeProblem(v.date, v.time, svc.durationMin);
+          const why = short && /תפוס/.test(this.timeProblem(v.date, v.time, this.dur()))
+            ? `${this.lenSay()}, ו${dayText} מ-${say(v.time)} אין רצף פנוי כזה.`
+            : this.timeProblem(v.date, v.time, this.dur());
           this.say(why);
           delete v.time;
           return this.offer(near, `הכי קרוב לזה ${why.includes(dayText) ? "" : `${dayText} `}יש לי ${orList(near)}. מה מתאים לך?`);
@@ -677,7 +738,7 @@ export class Run {
           const fit = slots.filter((t) => this.fits(t));
           if (fit.length && fit.length < 3 && v._auto) {
             // only one or two left on the nearest day: offer them together with the next day that has it
-            const next = (await getOpenDays(this.business, svc.durationMin, this.now)).find((d) => d.date > v.date && d.slots.some((t) => this.fits(t)));
+            const next = (await getOpenDays(this.business, this.dur(), this.now)).find((d) => d.date > v.date && d.slots.some((t) => this.fits(t)));
             if (next) {
               const more = next.slots.filter((t) => this.fits(t)).slice(0, 3 - fit.length);
               return this.offerAcross([...fit.map((t) => ({ date: v.date, time: t })), ...more.map((t) => ({ date: next.date, time: t }))],
@@ -692,7 +753,7 @@ export class Run {
           }
           const mid = v._part && isPart(v._part) ? PARTS[v._part][0] : v._after ?? v._before ?? slots[0];
           const near = nearest(slots, mid);
-          const outside = !this.windowOpen(v.date, svc.durationMin);
+          const outside = !this.windowOpen(v.date, this.dur());
           if (outside) this.say(`${dayText} אנחנו פתוחים ${this.hoursSay(v.date)}, אז ${label} אין 🙂`);
           else this.say(v._auto ? `${label} אין לי מקום בימים הקרובים 😕` : `${dayText} ${label} כבר אין מקום 😕`);
           const late = near.every((t) => t < mid), early = near.every((t) => t > mid);
@@ -700,7 +761,7 @@ export class Run {
         }
         if (v._soon && !v._all) {
           if (slots.length < 3) {
-            const next = (await getOpenDays(this.business, svc.durationMin, this.now)).find((d) => d.date > v.date);
+            const next = (await getOpenDays(this.business, this.dur(), this.now)).find((d) => d.date > v.date);
             if (next) {
               const more = next.slots.slice(0, 3 - slots.length);
               return this.offerAcross([...slots.map((t) => ({ date: v.date, time: t })), ...more.map((t) => ({ date: next.date, time: t }))],
@@ -721,30 +782,37 @@ export class Run {
         v._shown = slots.slice(page * 8, page * 8 + 8).join(",");
         v._sawAll = "1";
         const range = slots.length === 1 ? `רק ב-${say(slots[0])}` : `מ-${say(slots[0])} ועד ${say(slots.at(-1)!)}`;
-        const text = page > 0 ? "עוד שעות פנויות:" : `${dayText} יש לי פנוי ${range}. איזו שעה נוחה לך?\nאפשר לבחור מהרשימה או לכתוב, למשל "בצהריים" או "ב-12".`;
+        const text = page > 0 ? "עוד שעות פנויות:" : `${dayText} יש לי פנוי ${range}. איזו שעה נוחה לך?${this.pairNote(slots[0])}\nאפשר לבחור מהרשימה או לכתוב, למשל "בצהריים" או "ב-12".`;
         await this.send({ type: "list", text, button: "שעות פנויות", rows });
         return { wait: true };
       }
 
-      case "confirm_booking":
-        if (this.vars._move) this.say("ברגע שמאשרים, התור הקודם מתבטל והחדש נקבע במקומו.");
+      case "confirm_booking": {
+        const v = this.vars;
+        if (v._move) this.say(v._move.includes(",") ? "ברגע שמאשרים, שני התורים הקודמים מתבטלים והחדשים נקבעים במקומם." : "ברגע שמאשרים, התור הקודם מתבטל והחדש נקבע במקומו.");
+        const s1 = this.service(), s2 = this.service2();
+        const text = v._two && s1 && s2 && v.date && v.time
+          ? `רק לוודא, שני תורים ברצף:\n\n📅 ${fmtDay(v.date, tz)}\n🕐 ${v.time} ${v.name || "התור הראשון"} (${s1.name})\n🕐 ${this.second(v.time)} ${v.name2 || "התור השני"} (${s2.name})\n\nלקבוע?`
+          : this.render(step.text);
         await this.send({
-          type: "buttons", text: this.render(step.text),
+          type: "buttons", text,
           buttons: [{ id: "ok:yes", title: "אישור ✅" }, { id: "ok:change", title: "שינוי מועד" }, { id: "ok:cancel", title: "ביטול" }],
         });
         return { wait: true };
+      }
 
       case "create_booking": {
         const svc = this.service();
         const { date, time } = this.vars;
         if (!svc || !date || !time) return { next: this.firstOf("pick_service") };
-        const slots = await getSlots(this.business, svc.durationMin, date, this.now);
+        const slots = await getSlots(this.business, this.dur(), date, this.now);
         if (!slots.includes(time)) {
           this.say(step.takenText.replace(/\s*בחר\/י שעה אחרת:?\s*$/, ""));
           this.vars._near = time;
           delete this.vars.time;
           return { next: this.firstOf("pick_time") };
         }
+        if (this.vars._two) return this.createPair(step);
         const db = await getDb();
         const { start, end } = slotToDates(this.business, date, time, svc.durationMin);
         const customerName = this.vars.name || this.contact.name || "";
@@ -768,12 +836,18 @@ export class Run {
       case "my_appointments": {
         const list = await this.upcoming();
         if (!list.length) { await this.text(step.emptyText); return { next: step.next }; }
-        const rows = list.map((a) => ({
-          id: `cancel:${a.id}`, title: `${fmtDay(isoDate(a.startAt, tz), tz, true)} ${fmtTime(a.startAt, tz)}`,
-          description: `ביטול התור: ${a.serviceName}`,
-        }));
         const move = this.vars._mode === "move";
-        if (move) for (const r of rows) r.description = `הזזת התור: ${r.description.replace("ביטול התור: ", "")}`;
+        const names = new Set(list.map((a) => a.customerName)).size > 1;
+        let rows = list.map((a) => ({
+          id: `cancel:${a.id}`, title: `${fmtDay(isoDate(a.startAt, tz), tz, true)} ${fmtTime(a.startAt, tz)}`,
+          description: `${move ? "הזזת" : "ביטול"} התור: ${a.serviceName}${names && a.customerName ? ` · ${a.customerName}` : ""}`,
+        }));
+        // two appointments back to back (booked together): both at once, too
+        const pairs = this.pairs(list).map(([a, b]) => ({
+          id: `both:${a.id},${b.id}`, title: "שני התורים ביחד",
+          description: `${move ? "הזזת" : "ביטול"} ${fmtDay(isoDate(a.startAt, tz), tz, true)}, ${fmtTime(a.startAt, tz)} ו-${fmtTime(b.startAt, tz)}`,
+        }));
+        rows = [...rows.slice(0, 9 - pairs.length), ...pairs];
         rows.push({ id: "keep", title: move ? "לא להזיז כלום" : "לא לבטל כלום", description: "" });
         await this.send({ type: "list", text: move ? "איזה תור להזיז?" : this.render(step.text), button: "התורים שלי", rows });
         return { wait: true };
@@ -794,7 +868,7 @@ export class Run {
     const v = this.vars;
     v._shown = times.join(",");
     delete v._all;
-    await this.send({ type: "buttons", text: `${text}\nאפשר גם לכתוב לי שעה או יום אחר 🙂`, buttons: times.slice(0, 3).map((t) => ({ id: `time:${t}`, title: t })) });
+    await this.send({ type: "buttons", text: `${text}${this.pairNote(times[0])}\nאפשר גם לכתוב לי שעה או יום אחר 🙂`, buttons: times.slice(0, 3).map((t) => ({ id: `time:${t}`, title: t })) });
     return { wait: true };
   }
 
@@ -804,13 +878,73 @@ export class Run {
     v._shown = items.filter((x) => x.date === v.date).map((x) => x.time).join(",");
     delete v._all;
     const title = (x: { date: string; time: string }) => `${relativeDayLabel(x.date, this.now) || fmtDay(x.date, this.tz, true)} ${x.time}`;
-    await this.send({ type: "buttons", text: `${text}\nאפשר גם לכתוב לי שעה או יום אחר 🙂`, buttons: items.slice(0, 3).map((x) => ({ id: `slot:${x.date}:${x.time}`, title: title(x) })) });
+    await this.send({ type: "buttons", text: `${text}${this.pairNote(items[0]?.time)}\nאפשר גם לכתוב לי שעה או יום אחר 🙂`, buttons: items.slice(0, 3).map((x) => ({ id: `slot:${x.date}:${x.time}`, title: title(x) })) });
     return { wait: true };
   }
 
   clearBooking(all = false) {
     const keys = ["date", "time", "_dayPage", "_timePage", "_after", "_afterX", "_before", "_part", "_soon", "_auto", "_shown", "_all", "_near", "_approx", "_from", "_sawAll", "_wanted"];
-    for (const k of all ? ["serviceId", "_named", "_move", "_mode", ...keys] : keys) delete this.vars[k];
+    const pair = ["_two", "_svc2", "_who2", "name2", "_askName2", "_pairTold", "_many"];
+    for (const k of all ? ["serviceId", "_named", "_move", "_mode", ...pair, ...keys] : keys) delete this.vars[k];
+  }
+
+  /** Once per booking for two: the offered time is the first appointment's, and the second follows it. */
+  pairNote(t?: string) {
+    const v = this.vars;
+    if (!v._two || !t || v._pairTold) return "";
+    v._pairTold = "1";
+    return `\n(השעה היא של התור הראשון, והשני מיד אחריו. למשל ${say(t)} ואחריו ${say(this.second(t))}.)`;
+  }
+
+  /** The name question when two book together: both names at once, or only the second one when the first is known. */
+  async askNames(step: Extract<Step, { type: "ask" }>): Promise<EnterResult> {
+    const v = this.vars;
+    if (!v._named && this.contact.name) {
+      const db = await getDb();
+      const [prev] = await db.select({ id: schema.appointments.id }).from(schema.appointments)
+        .where(and(eq(schema.appointments.contactId, this.contact.id), eq(schema.appointments.customerName, this.contact.name))).limit(1);
+      if (prev) { v.name = this.contact.name; v._named = "1"; }
+    }
+    if (v._named && v.name && v.name2) return { next: step.next };
+    if (v._named && v.name) {
+      v._askName2 = "1";
+      await this.text(this.whoTo() ? `ואיך קוראים ${this.whoTo()}? (בשביל התור השני)` : "ועל איזה שם לרשום את התור השני?");
+      return { wait: true };
+    }
+    await this.text(this.vars._who2 ? `על איזה שמות לרשום? שלך ושל ${this.vars._who2} 🙂` : "על איזה שמות לרשום את שני התורים? למשל \"דני ויוסי\".");
+    return { wait: true };
+  }
+
+  /** Two appointments back to back, one per person, under the same phone number. */
+  async createPair(step: Extract<Step, { type: "create_booking" }>): Promise<EnterResult> {
+    const tz = this.tz;
+    const v = this.vars;
+    const s1 = this.service()!, s2 = this.service2()!;
+    const date = v.date!, t1 = v.time!, t2 = this.second(t1);
+    const n1 = v.name || this.contact.name || "", n2 = v.name2 || (n1 ? `${n1} (תור שני)` : "");
+    const db = await getDb();
+    const a = slotToDates(this.business, date, t1, s1.durationMin), b = slotToDates(this.business, date, t2, s2.durationMin);
+    const base = { businessId: this.business.id, contactId: this.contact.id, customerPhone: this.contact.waId, source: "bot" as const };
+    const [x, y] = await db.insert(schema.appointments).values([
+      { ...base, customerName: n1, serviceId: s1.id, serviceName: s1.name, startAt: a.start, endAt: a.end, notes: `ביחד עם ${n2} (${t2})` },
+      { ...base, customerName: n2, serviceId: s2.id, serviceName: s2.name, startAt: b.start, endAt: b.end, notes: `ביחד עם ${n1} (${t1})` },
+    ]).returning();
+    await scheduleReminder(this.business, x, this.now.toJSDate());
+    await scheduleReminder(this.business, y, this.now.toJSDate());
+    const old = (v._move ?? "").split(",").filter(Boolean);
+    const moved = [];
+    for (const id of old) { const m = await cancelAppointment(this.business, id, "moved"); if (m) moved.push(m); }
+    const lines = `${fmtDay(date, tz)}:\n${t1} ${n1}, ${s1.name}\n${t2} ${n2}, ${s2.name}`;
+    if (moved.length) {
+      const was = moved.map((m) => fmtTime(m.startAt, tz)).join(" ו-");
+      await this.text(`${moved.length > 1 ? "התורים הועברו" : "התור הועבר"} ✅\n${lines}\n${moved.length > 1 ? "התורים הקודמים" : "התור הקודם"} (${fmtDay(isoDate(moved[0].startAt, tz), tz)} ב-${was}) בוטל${moved.length > 1 ? "ו" : ""}.`);
+      await notifyOwner(this.business, `תורים הוזזו 🔁\n${n1} ו${n2} (${this.contact.waId})\nמ${fmtDay(isoDate(moved[0].startAt, tz), tz)} ${was}\nל${lines}`);
+    } else {
+      await this.text(`שני התורים נקבעו ✅\n${lines}\n📍 ${this.business.address || "—"}\n\nנשלח תזכורת לפני התורים. לביטול: "תפריט" ← "התורים שלי".`);
+      await notifyOwner(this.business, `2 תורים חדשים ברצף 📅\n${n1} ו${n2} (${this.contact.waId})\n${lines}`);
+    }
+    this.clearBooking(true);
+    return { next: step.next };
   }
 
   // ---------- steps: what the customer answered ----------
@@ -843,17 +977,31 @@ export class Run {
           const w = readWish(v, this.services, this.now);
           // names can be day names ("שני", "ראשון בתור"), so a bare day or service counts only with words of change
           const cue = /במקום|בעצם|אפשר|רגע|תשנה|לשנות|מחר|היום|מחרתיים|\?/.test(v);
-          if (w.time || w.after || w.soon || w.later || w.earlier || MORE_RE.test(norm(v)) || OTHER_DAY_RE.test(norm(v)) || ((w.date || w.part || w.serviceId) && cue)) {
+          if (w.time || w.after || w.soon || w.later || w.earlier || (w.two && !this.vars._two) || (w.one && this.vars._two) || MORE_RE.test(norm(v)) || OTHER_DAY_RE.test(norm(v)) || ((w.date || w.part || w.serviceId) && cue)) {
             if (MORE_RE.test(norm(v))) { for (const k of ["time", "_part", "_after", "_afterX", "_before", "_soon", "_timePage"]) delete this.vars[k]; this.vars._all = "1"; }
             if (OTHER_DAY_RE.test(norm(v))) { this.clearBooking(); return { goto: this.firstOf("pick_day")! }; }
             this.applyWish(w);
-            if (!w.time) delete this.vars.time;
+            if (!w.time && (wishSaysWhen(w) || w.later || w.earlier || w.serviceId)) delete this.vars.time;
             return { goto: this.firstOf("pick_service")! };
           }
         }
         // "תודה!", "היי", "👍" is never the answer to a question, and a question back is not a name or a phone number
         if (step.validate === "name" && /^(כן|לא|יאללה|בטח|אישור|נכון|ok)[\s!.]*$/i.test(v)) return { retry: true, hint: "רק צריך שם 🙂" };
         if (NOT_AN_ANSWER.test(v) || (step.validate && (/\?\s*$/.test(v) || QUESTION_START.test(v)))) return { retry: true, hint: step.validate === "name" ? "רק כדי לסיים 🙂" : undefined };
+        if (step.validate === "name" && step.saveAs === "name" && this.vars._two) {
+          const okName = (x: string) => x.length >= 2 && x.length <= 40 && !/\d{3,}/.test(x) && x.split(/\s+/).length <= 4;
+          if (this.vars._askName2) {
+            const n2 = cleanName(v);
+            if (!okName(n2)) return { retry: true, hint: "לא הצלחתי לקלוט את השם 🙂" };
+            this.vars.name2 = n2; delete this.vars._askName2;
+            return { next: step.next };
+          }
+          const names = splitNames(v);
+          if (!names.every(okName)) return { retry: true, hint: "לא הצלחתי לקלוט את השמות 🙂" };
+          const r = await this.saveAnswer(step, names[0]);
+          if (names[1]) { this.vars.name2 = names[1]; return r; }
+          return { reenter: true }; // the first name is in: now the second one
+        }
         if (step.validate === "name") {
           const name = cleanName(v);
           if (name !== v && name.length >= 2) return this.saveAnswer(step, name);
@@ -865,10 +1013,23 @@ export class Run {
 
       case "pick_service": {
         const n = /^\d{1,2}$/.test(t) ? +t - 1 : -1;
+        if (text) {
+          const w = readWish(text, this.services, this.now);
+          if (w.two || w.one) this.applyWish({ ...w, serviceId: undefined, serviceId2: w.serviceId2 });
+          // "תספורת וצבע" when two book together: one service each
+          const list = this.vars._two ? matchServices(text, this.services) : [];
+          if (list.length >= 2) {
+            this.applyWish({ ...w, serviceId: list[0].id, two: undefined, one: undefined, serviceId2: undefined });
+            this.vars._svc2 = list[1].id;
+            return { next: step.next };
+          }
+          if (w.serviceId2) return { next: step.next };
+        }
         const s = this.services.find((x) => `svc:${x.id}` === id) ?? this.services[n]
           ?? (t.length >= 2 ? matchService(text, this.services) ?? this.services.find((x) => norm(x.name).includes(t)) : undefined);
+        if (!s && text) { const w = readWish(text, this.services, this.now); if (w.two || w.one) return { reenter: true }; }
         if (s) {
-          this.applyWish({ ...readWish(text, this.services, this.now), serviceId: s.id });
+          this.applyWish({ ...readWish(text, this.services, this.now), serviceId: s.id, two: undefined, one: undefined, serviceId2: undefined });
           if (PRICE_RE.test(t)) this.sayPrice(s);
           return { next: step.next };
         }
@@ -886,7 +1047,7 @@ export class Run {
         if (id.startsWith("slot:")) { this.applyWish({ date: id.slice(5, 15), time: id.slice(16) }); return { goto: this.firstOf("pick_service")! }; }
         if (!text) return { retry: true };
         const w = readWish(text, this.services, this.now);
-        if (w.serviceId || wishSaysWhen(w)) { this.applyWish(w); return { goto: this.firstOf("pick_service")! }; }
+        if (changes(w)) { this.applyWish(w); return { goto: this.firstOf("pick_service")! }; }
         if (NO_RE.test(t)) return { retry: true, hint: "אין בעיה 🙂 אפשר לכתוב לי איזה יום ושעה נוחים לך, ואבדוק מה יש." };
         if (CONFUSED.test(t)) return { retry: true, hint: "סליחה אם לא הייתי ברור 🙂 צריך רק לבחור יום מהרשימה, או לכתוב לי איזה יום נוח לך." };
         return { retry: true, hint: "לא בטוח שהבנתי איזה יום 🙂 אפשר לבחור מהרשימה או לכתוב, למשל \"מחר\" או \"יום רביעי\"." };
@@ -911,7 +1072,7 @@ export class Run {
         }
         if (OTHER_DAY_RE.test(t)) { this.clearBooking(); return { goto: this.firstOf("pick_day")! }; }
         const w = readWish(text, this.services, this.now, true);
-        if (w.serviceId || wishSaysWhen(w) || w.later || w.earlier) {
+        if (changes(w) || w.later || w.earlier) {
           if ((w.later || w.earlier) && !v._shown) return { retry: true };
           this.applyWish(w);
           return { goto: this.firstOf("pick_service")! };
@@ -926,6 +1087,10 @@ export class Run {
           this.clearBooking();
           return { goto: this.firstOf("pick_day")! };
         }
+        if (text && !id && (readWish(text, this.services, this.now).one || readWish(text, this.services, this.now).two)) {
+          this.applyWish(readWish(text, this.services, this.now));
+          return { goto: this.firstOf("pick_service")! };
+        }
         if (id === "ok:cancel" || /^(לא|ביטול|בטל)/.test(t)) {
           await this.text(step.cancelText);
           this.state = null;
@@ -933,7 +1098,10 @@ export class Run {
         }
         if (text) {
           const w = readWish(text, this.services, this.now, false);
-          if (w.serviceId || wishSaysWhen(w)) { this.applyWish(w); return { goto: this.firstOf("pick_service")! }; }
+          if (changes(w)) {
+            this.applyWish(w);
+            return { goto: this.firstOf("pick_service")! };
+          }
         }
         return { retry: true };
       }
@@ -941,12 +1109,27 @@ export class Run {
       case "my_appointments": {
         if (id === "keep" || /^(לא|השאר)/.test(t)) { delete this.vars._mode; await this.text("מעולה, התורים נשארים כמו שהם 👍"); return { next: step.next }; }
         const list = await this.upcoming();
+        // both appointments of a pair: the row, or "את שניהם" when there is only one pair
+        const pairs = this.pairs(list);
+        const both = id.startsWith("both:") ? id.slice(5).split(",")
+          : pairs.length === 1 && /שניהם|שתיהן|שני התורים|את שני|שנינו|כולם/.test(t) ? pairs[0].map((x) => x.id) : null;
+        if (both && both.every((x) => list.some((y) => y.id === x))) {
+          if (this.vars._mode === "move") {
+            const go = await this.startMove(both);
+            if (go) return { goto: go };
+          }
+          const gone = [];
+          for (const x of both) { const c = await cancelAppointment(this.business, x, "customer", false); if (c) gone.push(c); }
+          if (gone.length) await notifyOwner(this.business, `2 תורים בוטלו ❌\n${gone.map((g) => g.customerName).join(" ו")} (${this.contact.waId})\n${fmtDay(isoDate(gone[0].startAt, this.tz), this.tz)} ${gone.map((g) => fmtTime(g.startAt, this.tz)).join(" ו-")}`);
+          await this.text("שני התורים בוטלו. נשמח לראות אתכם בפעם אחרת 🙏");
+          return { next: step.next };
+        }
         const n = /^\d{1,2}$/.test(t) ? +t - 1 : -1;
         const a = list.find((x) => `cancel:${x.id}` === id) ?? list[n];
         if (!a && text && MOVE_RE.test(t) && list.length) { this.vars._mode = "move"; return { reenter: true }; }
         if (!a) return { retry: true };
         if (this.vars._mode === "move") {
-          const go = await this.startMove(a.id);
+          const go = await this.startMove([a.id]);
           if (go) return { goto: go };
         }
         await cancelAppointment(this.business, a.id, "customer");
@@ -990,9 +1173,16 @@ export class Run {
       await this.text("התור הזה כבר לא פעיל. לקביעת תור חדש אפשר לכתוב \"תפריט\".");
       return;
     }
+    // a reminder for two people booked together answers for both
+    const { next } = await partnerOf(appt);
     if (action === "ok") {
-      await db.update(schema.appointments).set({ status: "confirmed" }).where(eq(schema.appointments.id, appt.id));
-      await this.text("תודה, רשמתי שאת/ה מגיע/ה. נתראה! 🙌");
+      await db.update(schema.appointments).set({ status: "confirmed" }).where(inArray(schema.appointments.id, next ? [appt.id, next.id] : [appt.id]));
+      await this.text(next ? "תודה, רשמתי ששניכם מגיעים. נתראה! 🙌" : "תודה, רשמתי שאת/ה מגיע/ה. נתראה! 🙌");
+    } else if (next) {
+      await cancelAppointment(this.business, appt.id, "customer", false);
+      await cancelAppointment(this.business, next.id, "customer", false);
+      await notifyOwner(this.business, `2 תורים בוטלו ❌\n${appt.customerName} ו${next.customerName} (${this.contact.waId})\n${fmtDay(isoDate(appt.startAt, this.tz), this.tz)} ${fmtTime(appt.startAt, this.tz)} ו-${fmtTime(next.startAt, this.tz)}`);
+      await this.text("שני התורים בוטלו. לקביעת תור חדש אפשר לכתוב \"תפריט\".");
     } else {
       await cancelAppointment(this.business, appt.id, "customer");
       await this.text("התור בוטל. לקביעת תור חדש אפשר לכתוב \"תפריט\".");
