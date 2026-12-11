@@ -2,7 +2,7 @@ import { and, asc, eq, inArray, lt, lte } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import { logEvent } from "@/lib/log";
 import { fmtDay, fmtTime, isoDate } from "@/lib/time";
-import { partnerOf } from "./bookings";
+import { groupOf } from "./bookings";
 import { deliver } from "./deliver";
 
 const WINDOW_MS = 24 * 3600_000;
@@ -20,17 +20,18 @@ async function sendReminder(appointmentId: string) {
   const day = fmtDay(isoDate(appt.startAt, tz), tz), time = fmtTime(appt.startAt, tz);
   const windowOpen = contact.waId.startsWith("sim-")
     || (conversation.lastInboundAt && Date.now() - conversation.lastInboundAt.getTime() < WINDOW_MS);
-  // two people booked back to back get one reminder, sent with the first appointment's
-  const { prev, next } = await partnerOf(appt);
-  if (prev && windowOpen) return;
-  const text = next
-    ? `היי ${appt.customerName || ""} 👋 תזכורת לתורים ב${business.name}, ${day}:\n${time} ${appt.customerName}, ${appt.serviceName}\n${fmtTime(next.startAt, tz)} ${next.customerName}, ${next.serviceName}\nמגיעים? אם רק אחד מכם מגיע, אפשר לכתוב לי.`
+  // people booked together get one reminder, sent with the first appointment's
+  const group = await groupOf(appt);
+  if (group.length > 1 && group[0].id !== appt.id && windowOpen) return;
+  const many = group.length > 1;
+  const text = many
+    ? `היי ${appt.customerName || ""} 👋 תזכורת לתורים ב${business.name}, ${day}:\n${group.map((g) => `${fmtTime(g.startAt, tz)} ${g.customerName}, ${g.serviceName}`).join("\n")}\nמגיעים? אם רק ${group.length === 2 ? "אחד" : "חלק"} מכם מגיע${group.length === 2 ? "" : "ים"}, אפשר לכתוב לי.`
     : `היי ${appt.customerName || ""} 👋 תזכורת לתור ב${business.name}:\n${appt.serviceName}, ${day} בשעה ${time}.\nמגיעים?`;
 
   if (windowOpen) {
     const r = await deliver(business, conversation, contact, {
       type: "buttons", text,
-      buttons: [{ id: `appt:ok:${appt.id}`, title: next ? "מגיעים ✅" : "מגיע/ה ✅" }, { id: `appt:no:${appt.id}`, title: next ? "ביטול שני התורים" : "ביטול התור" }],
+      buttons: [{ id: `appt:ok:${appt.id}`, title: many ? "מגיעים ✅" : "מגיע/ה ✅" }, { id: `appt:no:${appt.id}`, title: !many ? "ביטול התור" : group.length === 2 ? "ביטול שני התורים" : "ביטול כל התורים" }],
     }, "system");
     if (!r.ok) throw new Error(r.error ?? "send failed");
   } else if (business.settings.reminderTemplate) {

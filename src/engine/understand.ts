@@ -77,27 +77,112 @@ export function matchService(text: string, services: Service[]): Service | null 
   return t.length >= 2 ? services.find((s) => clean(s.name).toLowerCase() === t) ?? null : null;
 }
 
-/** People a customer may bring along, as written after "ל"/"ו": the second appointment is for them. */
-const KIN = "בן|בת|ילד|ילדה|ילדים|אבא|אמא|אח|אחות|חבר|חברה|בעלי|אשתי|בן הזוג|בת הזוג|שותף|שותפה|סבא|סבתא";
-/** "לי ולבן שלי", "לשנינו", "אני והחבר שלי", "שני תורים": one booking for two people, back to back. */
-export const TWO_RE = new RegExp(`(^|\\s)(ב|ש)?לי ו(גם )?ל(?!א(\\s|$))|לשנינו|לשתינו|לשניים|לשניהם|לשתיהן|לשני אנשים|לשתי אנשים|שני תורים|2 תורים|תור זוגי|תורים צמודים|תורים ברצף|גם ל(ה)?(${KIN})(?=\\s|$)|אני ו(ה)?(${KIN})(?=\\s|$)|(יחד|ביחד) עם (ה)?(${KIN})(?=\\s|$)|(^|\\s)(ה)?(${KIN}) שלי (גם|איתי)|for (the )?two of us|for two`);
-/** "ולבן שלי צבע", "לשני זה תספורת": said about the second person's appointment */
-export const FOR_OTHER_RE = new RegExp(`(^|\\s)(ו|גם )?ל(ה)?(${KIN})(?=\\s|$)|לתור השני|בתור השני`);
-/** Three people or more: the bot books up to two back-to-back appointments */
-export const MANY_RE = /לשלושה|לשלושתנו|לשלושתם|לכולנו|לכל המשפחה|שלושה תורים|3 תורים|ארבעה תורים|4 תורים|לארבעה|ולשני הילדים|ולשלושת|ולשתי הבנות|ולשני הבנים/;
-/** "רק לי", "רק תור אחד": back to one appointment */
-export const ONE_RE = /רק (לי|אחד|אחת|תור אחד|בשבילי)|תור אחד בלבד|בלי (ה)?(בן|בת|ילד|ילדה|חבר|חברה|בעלי|אשתי)/;
-/** What the second person is, as the bot says it back: "הבן שלך", "בעלך". */
-export function readWho(text: string): string | undefined {
-  const m = clean(text).match(new RegExp(`(?:^|\\s)(?:וגם |ו|גם |עם |אני ו)(?:ל)?(?:ה)?(${KIN})(?=\\s|$)`));
-  const m2 = m ?? clean(text).match(new RegExp(`(?:^|\\s)(?:ה)?(${KIN}) שלי`));
-  if (!m2) return undefined;
-  const k = m2[1];
+/** People a customer may bring along. Plural ones count as several people ("ולשני הילדים", "ההורים שלי"). */
+const KIN_ONE = ["בן", "בת", "ילד", "ילדה", "אבא", "אמא", "אח", "אחות", "חבר", "חברה", "בעלי", "אשתי", "בןהזוג", "בתהזוג", "שותף", "שותפה", "סבא", "סבתא", "אחיין", "אחיינית", "נכד", "נכדה"];
+const KIN_MANY: Record<string, number | null> = { ילדים: null, בנים: null, בנות: null, ילדות: null, חברים: null, חברות: null, אחים: null, אחיות: null, נכדים: null, הורים: 2, תאומים: 2, תאומות: 2 };
+const NUM_WORD: Record<string, number> = {
+  אחד: 1, אחת: 1, שניים: 2, שתיים: 2, שני: 2, שתי: 2, שלושה: 3, שלוש: 3, שלושת: 3, ארבעה: 4, ארבע: 4, ארבעת: 4,
+  חמישה: 5, חמש: 5, חמשת: 5, שישה: 6, שש: 6, ששת: 6, שבעה: 7, שבע: 7, שבעת: 7, שמונה: 8, שמונת: 8, תשעה: 9, עשרה: 10,
+};
+/** "3", "שלושה", "ארבע": a number of people, or undefined */
+export function parseCount(text: string): number | undefined {
+  const t = clean(text).replace(/^(אנחנו|אנו|יש|ל|ל-)\s*/, "").replace(/\s*(אנשים|איש|נפשות|תורים)$/, "");
+  if (/^\d{1,2}$/.test(t)) return +t;
+  return NUM_WORD[t.replace(/^ל/, "")];
+}
+const MANY_WORDS = Object.keys(NUM_WORD).filter((k) => NUM_WORD[k] >= 2).join("|");
+/** "לשלושתנו", "ל-3 אנשים", "4 תורים", "אנחנו חמישה": how many people, said as a number */
+const COLLECTIVE: Record<string, number> = { שנינו: 2, שתינו: 2, שניהם: 2, שתיהן: 2, שניכם: 2, שלושתנו: 3, שלושתם: 3, שלושתכן: 3, שלושתכם: 3, ארבעתנו: 4, ארבעתם: 4, חמשתנו: 5, ששתנו: 6 };
+const COUNT_RE = new RegExp(`(?:^|\\s)(?:ל|ל-|לכל |גם )?(?:ה)?(${Object.keys(COLLECTIVE).join("|")})(?=\\s|$)|(?:^|\\s)(?:ל-?|בשביל )?(\\d{1,2}|${MANY_WORDS}) (?:אנשים|איש|נפשות|תורים|בנאדם|חברים)(?=\\s|$)|(?:^|\\s)אנחנו (\\d{1,2}|${MANY_WORDS})(?=\\s|$)|(?:^|\\s)ל(שניים|שלושה|ארבעה|חמישה|שישה)(?=\\s|$)`);
+/** "לכל המשפחה", "לכולנו": a group, but not how many */
+const GROUP_RE = /לכל המשפחה|לכולנו|לכולם|למשפחה|לכל החבר(ה|ים)|תורים לכולנו/;
+/** "רק לי", "רק תור אחד": back to one appointment; "בלי הבן": one person less */
+export const ONE_RE = /רק (לי|אחד|אחת|תור אחד|בשבילי)|תור אחד בלבד|רק אני/;
+const LESS_RE = new RegExp(`(^|\\s)בלי (ה)?(${KIN_ONE.join("|")})(?=\\s|$)`);
+/** "ולבן שלי צבע", "לתור השני": the relative a service is said for ("" for "the second one"), or undefined */
+export function FOR_OTHER(t: string): string | undefined {
+  const m = t.replace(/בן הזוג/g, "בןהזוג").replace(/בת הזוג/g, "בתהזוג").match(new RegExp(`(?:^|\\s)(?:ו|וגם |גם )?ל(?:ה)?(${KIN_ONE.join("|")})(?=\\s|$)`));
+  if (m) return whoOf(m[1], 1);
+  return /לתור השני|בתור השני/.test(t) ? "" : undefined;
+}
+
+/**
+ * "תספורת לכולם ולבן שלי צבע": two services, one for everyone and one for a single person.
+ * Returns which service is everyone's and who gets the other one, or undefined.
+ */
+export function forAllAndOne(text: string, list: { id: string }[]): { all: string; one: string; who: string } | undefined {
+  if (list.length !== 2) return undefined;
+  const t = clean(text);
+  const who = FOR_OTHER(t);
+  const allAt = t.search(/(^|\s)(ל|ו|ול)?(כולם|כולנו|שאר|כל השאר|כל השאר)(?=\s|$)/);
+  if (!who || allAt < 0) return undefined;
+  const whoAt = t.search(new RegExp(`(^|\\s)(?:ו|וגם |גם )?ל(?:ה)?(${KIN_ONE.join("|")})(?=\\s|$)`));
+  return allAt < whoAt ? { all: list[0].id, one: list[1].id, who } : { all: list[1].id, one: list[0].id, who };
+}
+
+/** How the bot says a relative back: "בעלי" -> "בעלך", "בן" -> "הבן שלך", 2 + "ילדים" -> "שני הילדים שלך". */
+function whoOf(k: string, count: number | null) {
   if (k === "בעלי") return "בעלך";
   if (k === "אשתי") return "אשתך";
-  if (k === "ילדים") return undefined;
+  if (k === "בןהזוג") return "בן הזוג שלך";
+  if (k === "בתהזוג") return "בת הזוג שלך";
   if (/^(אבא|אמא|סבא|סבתא)$/.test(k)) return `${k} שלך`;
+  if (k in KIN_MANY) return `${count && count > 1 && KIN_MANY[k] == null ? `${["", "", "שני", "שלושת", "ארבעת", "חמשת"][count] ?? count} ` : ""}ה${k} שלך`;
   return `ה${k} שלך`;
+}
+
+/**
+ * Who a booking is for: "לי ולבן שלי" (2), "אני, אשתי והילדים" (a group, how many unknown: ask), "לשלושתנו" (3),
+ * "גם לבת שלי" (one more than now), "לבן שלי ולבת שלי" (2, not the writer), "תספורת לבן שלי" (one person).
+ */
+export type Party = { n?: number; add?: number; ask?: number; whos: string[]; notMe?: boolean };
+export function readParty(text: string): Party {
+  const t = clean(text).replace(/בן הזוג/g, "בןהזוג").replace(/בת הזוג/g, "בתהזוג");
+  const toks = t.split(" ");
+  const kinWord = `(?:${[...KIN_ONE, ...Object.keys(KIN_MANY)].join("|")})`;
+  const me = /(^|\s)(גם |וגם |ו)?(ב)?לי(\s|$)|בשבילי|(^|\s)(יחד|ביחד) עם (ה)?\S+ שלי/.test(t)
+    || new RegExp(`(^|\\s)אני\\s*(,\\s*|\\sו)(ל)?(ה)?(\\S+ )?${kinWord}`).test(text.replace(/בן הזוג/g, "בןהזוג").replace(/בת הזוג/g, "בתהזוג"));
+  const kin: { who: string; count: number | null; and: boolean; gam: boolean }[] = [];
+  for (let i = 0; i < toks.length; i++) {
+    const m = toks[i].match(/^(ו?)(ל?)(.+)$/); // "ולבן", "והילדים", "לבעלי", "להורים"
+    if (!m) continue;
+    const isKin = (x: string) => KIN_ONE.includes(x) || x in KIN_MANY;
+    const base = isKin(m[3]) ? m[3] : m[3].startsWith("ה") ? m[3].slice(1) : m[3];
+    const one = KIN_ONE.includes(base), many = base in KIN_MANY;
+    if (!one && !many) continue;
+    const before = toks[i - 1] ?? "";
+    const num = NUM_WORD[before.replace(/^ו?ל?/, "")] ?? (/^\d$/.test(before) ? +before : undefined);
+    const lead = toks[i - (num ? 2 : 1)] ?? ""; // the word before the relative (and its number)
+    const mine = /^(שלי|שלנו)$/.test(toks[i + 1] ?? "") || base === "בעלי" || base === "אשתי";
+    const gam = lead === "גם" || lead === "וגם";
+    const and = !!m[1] || (!!num && before.startsWith("ו")) || /^(וגם|עם|ועם)$/.test(lead) || (mine && /^(גם|איתי)$/.test(toks[i + 2] ?? ""));
+    // "בן" or "בת" alone may be a name ("דני ובן"); a relative is someone's, or comes after "ל"/"ו"/"גם"/a number
+    if (!mine && !m[2] && !gam && !num && !(and && many)) continue;
+    const count = one ? 1 : num ?? KIN_MANY[base];
+    kin.push({ who: whoOf(base, count), count, and, gam });
+  }
+  const out: Party = { whos: kin.map((k) => k.who) };
+  const c = clean(text).match(COUNT_RE);
+  if (c) {
+    const w = c[2] ?? c[3] ?? c[4];
+    const n = c[1] ? COLLECTIVE[c[1]] : NUM_WORD[w] ?? +w;
+    if (n >= 2) { out.n = n; return out; }
+  }
+  if (GROUP_RE.test(t)) { out.ask = 2; return out; }
+  if (/שני תורים|2 תורים|תור זוגי|תורים צמודים|תורים ברצף|for (the )?two of us|for two/.test(t)) { out.n = 2; return out; }
+  if (!kin.length) return out;
+  const others = kin.reduce((s, k) => s + (k.count ?? 2), 0); // "הילדים": two at least
+  const unknown = kin.some((k) => k.count == null);
+  if (me && (kin.some((k) => k.and || k.gam) || /(^|\s)(ב)?לי ו/.test(t))) {
+    if (unknown) out.ask = 1 + others; else out.n = 1 + others;
+  } else if (kin.every((k) => k.gam || k.and) && kin.some((k) => k.gam)) {
+    out.add = others; // "גם לבת שלי": one more than they asked for so far
+    if (unknown) out.ask = others + 1;
+  } else if (others >= 2) {
+    if (unknown) out.ask = others; else out.n = others;
+    out.notMe = true;
+  }
+  return out;
 }
 
 /** Every service the text names, in the order they are written: "לי תספורת ולבן שלי צבע". */
@@ -121,9 +206,13 @@ export type Wish = {
   /** "בסביבות 11": close to this time, not exactly */ approx?: boolean;
   /** "שבוע הבא": the first day of that week */ week?: string;
   later?: boolean; earlier?: boolean;
-  /** booking for two people back to back; who the second one is; a second service when each wants another */
-  two?: boolean; one?: boolean; many?: boolean; who?: string; serviceId2?: string;
-  /** "ולבן שלי צבע": a service said for the second person */ forOther?: boolean;
+  /**
+   * Booking for a group, one appointment each: how many people (n), how many more than now (add), a group of
+   * unknown size (ask: at least this many), back to one (one), one less (less), who the others are (whos),
+   * the services each one wants in order (serviceIds), and booking for others only (notMe)
+   */
+  n?: number; add?: number; ask?: number; one?: boolean; less?: boolean; whos?: string[]; serviceIds?: string[]; notMe?: boolean;
+  /** "ולבן שלי צבע": a service said for one of the others (who, or "" when it does not say) */ forOther?: string;
 };
 
 /**
@@ -160,23 +249,30 @@ export function readWish(text: string, services: Service[], now: DateTime, bareN
   }
   const part = parsePart(text);
   if (part && !w.time && !w.after && !w.before) w.part = part;
-  if (MANY_RE.test(t)) w.many = true;
-  // "לי תספורת ולבן שלי צבע": me, and someone else further on in the sentence
-  const meAndOther = /(^|\s)(גם )?לי(\s|$)|(^|\s)אני\s/.test(t) && new RegExp(`(^|\\s)(וגם |ו)ל(ה)?(${KIN})(?=\\s|$)`).test(t);
-  if (TWO_RE.test(t) || meAndOther || w.many) {
-    w.two = true;
-    const who = readWho(text);
-    if (who) w.who = who;
+  const p = readParty(text);
+  if (p.n) w.n = p.n;
+  if (p.add) w.add = p.add;
+  if (p.ask) w.ask = p.ask;
+  if (p.notMe) w.notMe = true;
+  if (p.whos.length && (p.n || p.add || p.ask)) w.whos = p.whos;
+  if (p.n || p.add || p.ask) {
     const list = matchServices(text, services);
-    if (list.length >= 2) { w.serviceId = list[0].id; w.serviceId2 = list[1].id; }
+    if (list.length >= 2) { w.serviceId = list[0].id; w.serviceIds = list.map((x) => x.id); }
   } else if (ONE_RE.test(t)) w.one = true;
-  if (w.serviceId && !w.serviceId2 && FOR_OTHER_RE.test(t)) w.forOther = true;
+  else if (LESS_RE.test(t)) w.less = true;
+  // "ולבן שלי צבע": one service, said about someone else
+  if (w.serviceId && !w.serviceIds && !w.n && !w.ask) {
+    const fo = FOR_OTHER(t);
+    if (fo !== undefined) w.forOther = fo;
+  }
   if (SOONEST_RE.test(t)) { w.soon = true; if (/עכשיו|כרגע|(^|\s)now($|\s)/i.test(t) && !w.date) w.date = now.toISODate()!; }
   else if (LATER_RE.test(t)) w.later = true;
   else if (EARLIER_RE.test(t)) w.earlier = true;
   return w;
 }
 
+/** A sentence that changes who the booking is for */
+export const party = (w: Wish) => !!(w.n || w.add || w.ask);
 export const wishSaysWhen = (w: Wish) => !!(w.date || w.time || w.part || w.soon || w.after || w.before || w.week);
 export const toMin = (t: string) => +t.slice(0, 2) * 60 + +t.slice(3);
 /** "09:30" -> "9:30": how people write times in a sentence. */

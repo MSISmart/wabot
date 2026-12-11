@@ -516,19 +516,28 @@ describe("two people", () => {
     expect(c.ids).toContain("time:12:00");
   });
 
-  it("a free half hour is not enough for two: says so and offers times that fit", async () => {
+  it("two in a row do not fit at that time, but with a gap they do: booked with the gap, said plainly", async () => {
     await book(SUN2, "2027-01-05", "16:00");
-    const c = await chat(SUN2, ["לשנינו תספורת ביום שלישי ב-15:30"]);
-    expect(c.text).toMatch(/אין רצף פנוי כזה/);
-    expect(c.ids).not.toContain("time:15:30");
+    const c = await chat(SUN2, ["לשנינו תספורת ביום שלישי ב-15:30", "שגיא ונטע", "כן"]);
+    expect(c.replies[0][0].text).toMatch(/ב-15:30 אין לי שני תורים צמודים, אז ביום שלישי 5\/1 זה יוצא 15:30 ו-16:30/);
+    expect(c.replies[1][0].text).toMatch(/לא צמודים[\s\S]*15:30 שגיא[\s\S]*16:30 נטע/);
+    const list = await active(c.wa);
+    expect(list.map((a) => [a.customerName, hhmm(a.startAt)])).toEqual([["שגיא", "15:30"], ["נטע", "16:30"]]);
   });
 
-  it("someone added at the time step: the times are checked again for two", async () => {
+  it("no room for everyone even with a gap: says so and offers times that fit", async () => {
+    await book(SUN2, "2027-01-08", "12:30");
+    const c = await chat(SUN2, ["לי ולבן שלי תספורת ביום שישי ב-12"]);
+    expect(c.text).toMatch(/אין לי מקום לשני תורים, גם לא עם הפסקה ביניהם/);
+    expect(c.ids).not.toContain("time:12:00");
+  });
+
+  it("someone added at the name step: the time is checked again for two, with a gap if needed", async () => {
     await book(SUN2, "2027-01-06", "13:30");
     const c = await chat(SUN2, ["תספורת ביום רביעי ב-13", "אפשר גם לבן שלי?"]);
     expect(c.replies[0][0].text).toMatch(/מעולה|שם/);
-    expect(c.text).toMatch(/אין רצף פנוי כזה|תפוס/);
-    expect(c.ids).not.toContain("time:13:00");
+    expect(c.text).toMatch(/13:00 ו-14:00/);
+    expect(c.text).toMatch(/שלך ושל הבן שלך/);
   });
 
   it("changed their mind at the summary: only one appointment", async () => {
@@ -568,13 +577,112 @@ describe("two people", () => {
     expect(list.map((a) => [a.customerName, hhmm(a.startAt)])).toEqual([["גלית", "15:00"], ["מאיה", "15:30"]]);
   });
 
-  it("three people: says two is the most here", async () => {
-    const c = await chat(SUN2, ["אפשר תור לשלושתנו מחר?"]);
-    expect(c.text).toMatch(/עד שני תורים ברצף/);
-  });
-
   it("a booking just for my son is one appointment", async () => {
     const c = await chat(SUN2, ["תספורת לבן שלי מחר ב-16", "עידו", "כן"]);
     expect((await active(c.wa)).length).toBe(1);
+  });
+});
+
+/** Three people and more: any size up to six, back to back where the day has room, with gaps where it does not. */
+describe("groups", () => {
+  const WED = at("2027-01-11T08:00"); // Monday morning, a week the other scenarios never book
+  const mine = async (wa: string) => {
+    const db = await getDb();
+    const [c] = await db.select().from(schema.contacts).where(eq(schema.contacts.waId, wa));
+    return (await db.select().from(schema.appointments).where(eq(schema.appointments.contactId, c.id)).orderBy(asc(schema.appointments.startAt)))
+      .filter((a) => a.status === "booked" || a.status === "confirmed");
+  };
+  const hhmm = (d: Date) => DateTime.fromJSDate(d, { zone: Z }).toFormat("HH:mm");
+  const svc = async (name: string) => {
+    const db = await getDb();
+    return `svc:${(await db.select().from(schema.services).where(eq(schema.services.businessId, bizId))).find((x) => x.name === name)!.id}`;
+  };
+
+  it("for the three of us: three names, three appointments in a row", async () => {
+    const c = await chat(WED, ["אפשר תור לשלושתנו מחר ב-10?", { tap: await svc("תספורת") }, "דני, יוסי ורון", "כן"]);
+    expect(c.replies[0][0].text).toMatch(/לכולכם/);
+    expect(c.replies[1][0].text).toMatch(/מעולה, מחר \(יום שלישי 12\/1\) ב-10:00, 10:30 ו-11:00/);
+    expect(c.replies[1][0].text).toMatch(/על איזה שמות לרשום את שלושת התורים/);
+    expect(c.replies[2][0].text).toMatch(/3 תורים ברצף[\s\S]*10:00 דני[\s\S]*10:30 יוסי[\s\S]*11:00 רון/);
+    expect(c.text).toMatch(/שלושת התורים נקבעו/);
+    expect((await mine(c.wa)).map((a) => [a.customerName, hhmm(a.startAt)])).toEqual([["דני", "10:00"], ["יוסי", "10:30"], ["רון", "11:00"]]);
+  });
+
+  it("me, my wife and my son: asks the names by who they are, and a different service for one", async () => {
+    const c = await chat(WED, ["תור לי, לאשתי ולבן שלי ביום רביעי ב-12", "תספורת לכולם ולבן שלי צבע", "אבי, רותם ונדב", "מאשר"]);
+    expect(c.replies[1][0].text).toMatch(/שלך, של אשתך ושל הבן שלך/);
+    expect(c.replies[2][0].text).toMatch(/12:00 אבי \(תספורת\)[\s\S]*12:30 רותם \(תספורת\)[\s\S]*13:00 נדב \(צבע\)/);
+    const list = await mine(c.wa);
+    expect(list.map((a) => [a.customerName, a.serviceName])).toEqual([["אבי", "תספורת"], ["רותם", "תספורת"], ["נדב", "צבע"]]);
+    expect(list[0].notes).toBe("ביחד עם רותם (12:30), נדב (13:00)");
+  });
+
+  it("the whole family: asks how many first", async () => {
+    const c = await chat(WED, ["אפשר תור לכל המשפחה מחר בבוקר?", { tap: "n:4" }, { tap: await svc("תספורת") }]);
+    expect(c.replies[0][0].text).toMatch(/לכמה אנשים לקבוע/);
+    expect(c.replies[1][0].text).toMatch(/לכולכם/);
+    expect(c.text).toMatch(/וכל השאר מיד אחריו/);
+    expect(c.text).toMatch(/מחר \(יום שלישי 12\/1\) בבוקר/);
+  });
+
+  it("no room for three in a row that day: each option says everyone's time", async () => {
+    for (const t of ["09:30", "10:30", "11:30", "12:30", "13:30", "14:30", "15:30", "16:30"]) await book(WED, "2027-01-14", t);
+    const c = await chat(WED, ["לשלושתנו תספורת ביום חמישי בבוקר"]);
+    expect(c.text).toMatch(/אין לי 3 תורים צמודים, אז יש הפסקה ביניהם/);
+    expect(c.text).toMatch(/• 9:00, 10:00 ו-11:00/);
+    const d = await chat(WED, [{ tap: "time:09:00" }, "גל, עדי ושחר", "כן"], c.wa);
+    expect(d.replies[1][0].text).toMatch(/לא צמודים[\s\S]*09:00 גל[\s\S]*10:00 עדי[\s\S]*11:00 שחר/);
+    expect((await mine(c.wa)).map((a) => hhmm(a.startAt))).toEqual(["09:00", "10:00", "11:00"]);
+  });
+
+  it("a whole day with no room in a row: the list says when the others come", async () => {
+    for (const t of ["09:30", "10:30", "11:30", "12:30", "13:30", "14:30", "15:30", "16:30"]) await book(WED, "2027-01-21", t);
+    const c = await chat(WED, ["לשלושתנו תספורת ביום חמישי 21/1"]);
+    expect(c.text).toMatch(/אין לי 3 תורים צמודים, אז ליד כל שעה כתוב מתי השאר/);
+    expect(c.last?.type === "list" && c.last.rows[0].description).toBe("ואחריו 10:00 ו-11:00");
+  });
+
+  it("cancel all three at once; then one of them alone, and the other two stay together", async () => {
+    const c = await chat(WED, ["לי ולשני הילדים שלי תספורת ביום שני 18/1 ב-9", "מורן, אורי ויעל", "כן", "לבטל תור"]);
+    expect(c.titles).toContain("שלושת התורים ביחד");
+    const d = await chat(WED, [{ tap: c.ids.find((x) => x.startsWith("both:"))! }], c.wa);
+    expect(d.text).toMatch(/שלושת התורים בוטלו/);
+    expect((await mine(c.wa)).length).toBe(0);
+
+    const e = await chat(WED, ["לי ולשני הילדים שלי תספורת ביום שני 18/1 ב-14", "מורן, אורי ויעל", "כן", "לבטל תור"], c.wa);
+    const yael = (await mine(c.wa)).find((a) => a.customerName === "יעל")!;
+    await chat(WED, [{ tap: `cancel:${yael.id}` }], c.wa);
+    const left = await mine(c.wa);
+    expect(left.map((a) => a.customerName)).toEqual(["מורן", "אורי"]);
+    expect(left[0].notes).toBe("ביחד עם אורי (14:30)");
+    const f = await chat(WED, ["לבטל תור"], c.wa);
+    expect(f.titles).toContain("שני התורים ביחד");
+    void e;
+  });
+
+  it("move all three: same people and services, a new time", async () => {
+    const c = await chat(WED, ["תספורת לי ולשני הבנים שלי ביום שלישי 19/1 ב-10", "אלי, בן ותום", "כן", "אפשר להזיז את התורים?"]);
+    const d = await chat(WED, [{ tap: c.ids.find((x) => x.startsWith("both:"))! }, "ביום שלישי 19/1 ב-15", "כן"], c.wa);
+    expect(d.replies[0][0].text).toMatch(/נזיז את שלושת התורים שלכם/);
+    expect(d.text).toMatch(/התורים הועברו/);
+    expect((await mine(c.wa)).map((a) => [a.customerName, hhmm(a.startAt)])).toEqual([["אלי", "15:00"], ["בן", "15:30"], ["תום", "16:00"]]);
+  });
+
+  it("one less at the summary: two appointments instead of three", async () => {
+    const c = await chat(WED, ["תספורת לי, לאשתי ולבן שלי ביום רביעי 20/1 ב-10", "שי, ליאת ועמית", "בלי הבן", "ליאת", "כן"]);
+    expect(c.replies[2][0].text).toMatch(/בסדר, שני תורים/);
+    expect((await mine(c.wa)).length).toBe(2);
+  });
+
+  it("for my two children only: their names, not mine", async () => {
+    const c = await chat(WED, ["תספורת לשני הילדים שלי ביום רביעי 20/1 ב-15", "נועם ותמר", "כן"]);
+    expect(c.replies[0][0].text).toMatch(/של שני הילדים שלך/);
+    expect((await mine(c.wa)).map((a) => a.customerName)).toEqual(["נועם", "תמר"]);
+  });
+
+  it("more than six: a person arranges it", async () => {
+    const c = await chat(WED, ["תור ל-8 אנשים מחר"]);
+    expect(c.text).toMatch(/עד 6 תורים ביחד/);
+    expect(c.text).toMatch(/נציג/);
   });
 });

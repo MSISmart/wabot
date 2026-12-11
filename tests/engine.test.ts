@@ -291,6 +291,33 @@ describe("reminders", () => {
     expect(m.text).toContain("שני התורים בוטלו");
     expect((await appts()).filter((x) => pair.some((p) => p.id === x.id)).every((x) => x.status === "cancelled")).toBe(true);
   });
+
+  it("three people booked together get one reminder for all three", async () => {
+    const w = newUser();
+    await say(w, "תספורת גבר לשלושתנו ביום חמישי ב-12");
+    let m = await say(w, "רועי, אלמוג ושי");
+    expect(m.text).toContain("שי");
+    await tap(w, "ok:yes");
+    const db = await getDb();
+    const grp = (await appts()).filter((x) => ["רועי", "אלמוג", "שי"].includes(x.customerName ?? "") && x.status !== "cancelled").sort((a, b) => +a.startAt - +b.startAt);
+    expect(grp.length).toBe(3);
+    const start = new Date(Date.now() + 3 * 3600_000);
+    const len = grp[0].endAt.getTime() - grp[0].startAt.getTime();
+    for (const [i, a] of grp.entries()) {
+      await db.update(schema.appointments).set({ startAt: new Date(start.getTime() + i * len), endAt: new Date(start.getTime() + (i + 1) * len) }).where(eq(schema.appointments.id, a.id));
+      await db.update(schema.jobs).set({ runAt: new Date(Date.now() - 1000) }).where(sql`${schema.jobs.payload}->>'appointmentId' = ${a.id}`);
+    }
+    const before = (await outbox(w)).out.length;
+    await runDueJobs();
+    const { out } = await outbox(w);
+    expect(out.length).toBe(before + 1);
+    m = out.at(-1)!;
+    for (const n of ["רועי", "אלמוג", "שי"]) expect(m.text).toContain(n);
+    expect(m.text).toContain("אם רק חלק מכם מגיעים");
+    m = await tap(w, `appt:no:${grp[0].id}`, DateTime.now().setZone("Asia/Jerusalem"));
+    expect(m.text).toContain("שלושת התורים בוטלו");
+    expect((await appts()).filter((x) => grp.some((p) => p.id === x.id)).every((x) => x.status === "cancelled")).toBe(true);
+  });
 });
 
 describe("other templates and AI", () => {

@@ -68,3 +68,50 @@ export function slotToDates(business: Business, dateISO: string, time: string, d
   const start = DateTime.fromISO(`${dateISO}T${time}`, { zone: business.timezone });
   return { start: start.toJSDate(), end: start.plus({ minutes: durationMin }).toJSDate() };
 }
+
+/** A day for a group: start times for the first person, and when each of the others starts after them. */
+export type GroupDay = { date: string; all: string[]; b2b: string[]; plans: Record<string, string[]> };
+const toMin = (t: string) => +t.slice(0, 2) * 60 + +t.slice(3);
+const hm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+/**
+ * Times for several people on one day, one after another (one worker). Back to back where the day has room
+ * (b2b); otherwise each person at the earliest free time after the one before them, so the group still fits
+ * the day with gaps between. plans[t] = everyone's start time when the first one starts at t.
+ */
+export async function groupDays(business: Business, durs: number[], now: DateTime = DateTime.now().setZone(business.timezone), onlyDate?: string): Promise<GroupDay[]> {
+  const tz = business.timezone;
+  const dates = onlyDate ? [onlyDate]
+    : Array.from({ length: business.settings.maxDaysAhead + 1 }, (_, i) => now.plus({ days: i }).toISODate()!);
+  const from = onlyDate ? DateTime.fromISO(onlyDate, { zone: tz }).startOf("day") : now;
+  const to = onlyDate ? from.endOf("day") : now.plus({ days: business.settings.maxDaysAhead + 1 });
+  const busy = await loadBusy(business.id, from.toJSDate(), to.toJSDate());
+  const total = durs.reduce((a, b) => a + b, 0);
+  const out: GroupDay[] = [];
+  for (const date of dates) {
+    const per = new Map<number, string[]>();
+    const free = (d: number) => { if (!per.has(d)) per.set(d, slotsForDay(business, d, date, busy, now)); return per.get(d)!; };
+    const b2b = slotsForDay(business, total, date, busy, now);
+    const plans: Record<string, string[]> = {};
+    const all: string[] = [];
+    for (const t of free(durs[0])) {
+      let plan: string[] | null;
+      if (b2b.includes(t)) {
+        let m = toMin(t);
+        plan = durs.map((d) => { const s = hm(m); m += d; return s; });
+      } else {
+        plan = [t];
+        let end = toMin(t) + durs[0];
+        for (const d of durs.slice(1)) {
+          const s = free(d).find((x) => toMin(x) >= end);
+          if (!s) { plan = null; break; }
+          plan.push(s);
+          end = toMin(s) + d;
+        }
+      }
+      if (plan) { plans[t] = plan; all.push(t); }
+    }
+    if (all.length || onlyDate) out.push({ date, all, b2b, plans });
+  }
+  return out;
+}
