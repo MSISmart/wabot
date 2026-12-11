@@ -120,7 +120,9 @@ describe("appointment booking flow", () => {
     expect(rows(m)).not.toContain("time:09:30");
     expect(rows(m)).toContain("time:10:00");
     m = await say(wb, "9:30");
-    expect(m.type).toBe("list"); // re-prompted, not booked
+    expect(m.type).toBe("buttons"); // the closest free times are offered, nothing is booked
+    expect(m.text).toContain("כבר תפוס");
+    expect(rows(m)).toEqual(["time:10:00", "time:10:30", "time:11:00"]);
   });
 
   it("today respects lead time", async () => {
@@ -150,8 +152,7 @@ describe("appointment booking flow", () => {
     await say(we, "היי");
     let m = await say(we, "אבגדהוז");
     expect(m.type).toBe("list");
-    const { out } = await outbox(we);
-    expect(out.at(-2)!.text).toContain("לא הצלחתי להבין");
+    expect(m.text).toContain("לא בטוח שהבנתי"); // one message: the hint and the question together
     await tap(we, "book");
     m = await say(we, "תפריט");
     expect(rows(m)).toEqual(["book", "mine", "info", "human"]);
@@ -169,8 +170,9 @@ describe("appointment booking flow", () => {
     expect(rows(m)[0]).toMatch(/^day:/);
     await tap(wf, "day:2026-11-19");
     m = await tap(wf, "time:12:00");
-    expect(m.type).toBe("text"); // asks the name again
-    m = await say(wf, "רון");
+    expect(m.type).toBe("buttons"); // straight back to the summary: the name is not asked twice
+    expect(m.text).toContain("רון");
+    expect(m.text).toContain("19/11");
     m = await tap(wf, "ok:cancel");
     expect(m.text).toContain("לא קבעתי");
     expect((await appts()).some((a) => a.customerName === "רון")).toBe(false);
@@ -188,8 +190,10 @@ describe("appointment booking flow", () => {
     }
     expect((await tap(a, "ok:yes")).text).toContain("התור נקבע");
     const m = await tap(b, "ok:yes");
-    expect(m.type).toBe("list");
+    expect(m.type).toBe("buttons");
+    expect(m.text).toContain("נתפסה");
     expect(rows(m)).not.toContain("time:15:00");
+    expect(rows(m)).toContain("time:14:30"); // the closest times to the one that was lost
     expect((await appts()).filter((x) => x.customerName === "שני בתור").length).toBe(0);
   });
 
@@ -291,9 +295,8 @@ describe("other templates and AI", () => {
     // "thanks" is not a name: the bot answers it and asks again
     setAiOverride(async () => ({ intent: "smalltalk", answer: "בשמחה! 🙂" }));
     m = await say(w1, "תודה רבה!");
-    const tail = (await outbox(w1)).out.slice(-2);
-    expect(tail[0].text).toBe("בשמחה! 🙂");
-    expect(tail[1].text).toContain("על איזה שם");
+    expect(m.text).toContain("בשמחה! 🙂");
+    expect(m.text).toContain("על איזה שם");
     setAiOverride(async () => ({ intent: "book", serviceId: svc.id, date: "2026-11-22", time: "11:00" }));
     m = await say(w1, "גיל");
     expect(m.text).toContain("11:00");
@@ -305,14 +308,15 @@ describe("other templates and AI", () => {
     m = await say(w2, "תקבע לי תור בשבת בשלוש בלילה");
     expect(m.type).toBe("list");
     expect(rows(m)[0]).toMatch(/^day:/);
-    expect((await outbox(w2)).out.at(-2)!.text).toContain("אין תורים פנויים");
+    expect(m.text).toContain("סגורים");
 
     // 3) question gets an answer and then the menu
     setAiOverride(async () => ({ intent: "question", answer: "אנחנו ברחוב הרצל 10." }));
     const w3 = newUser();
     m = await say(w3, "איפה אתם נמצאים בדיוק?");
     expect(rows(m)).toEqual(["book", "mine", "info", "human"]);
-    expect((await outbox(w3)).out.at(-2)!.text).toBe("אנחנו ברחוב הרצל 10.");
+    expect(m.text).toContain("אנחנו ברחוב הרצל 10.");
+    expect(m.text).toContain("במה עוד אפשר לעזור");
 
     // 4) AI failure falls back to the normal menu
     setAiOverride(async () => null);
@@ -364,9 +368,10 @@ describe("time preferences", () => {
     let m = await tap(w, "book");
     m = await tap(w, rows(m)[0]);
     m = await say(w, "ביום ראשון אחרי 3");
-    expect(rows(m)[0]).toBe("time:15:00");
-    expect(rows(m)).toContain("time:first"); // "earlier times" is still reachable
-    m = await tap(w, "time:first");
+    expect(rows(m)).toEqual(["time:15:00", "time:15:30", "time:16:00"]);
+    expect(m.text).toContain("16:30"); // "and more until 16:30"
+    m = await say(w, "עוד שעות"); // every time of that day is still reachable
+    expect(m.type).toBe("list");
     expect(rows(m)[0]).toBe("time:09:00");
   });
   it("AI 'after' hint narrows the offered times", async () => {

@@ -55,11 +55,11 @@ export async function getSlots(business: Business, durationMin: number, dateISO:
 export async function getOpenDays(business: Business, durationMin: number, now: DateTime = DateTime.now().setZone(business.timezone)) {
   const end = now.plus({ days: business.settings.maxDaysAhead + 1 });
   const busy = await loadBusy(business.id, now.toJSDate(), end.toJSDate());
-  const days: { date: string; count: number }[] = [];
+  const days: { date: string; count: number; slots: string[] }[] = [];
   for (let i = 0; i <= business.settings.maxDaysAhead; i++) {
     const date = now.plus({ days: i }).toISODate()!;
-    const count = slotsForDay(business, durationMin, date, busy, now).length;
-    if (count) days.push({ date, count });
+    const slots = slotsForDay(business, durationMin, date, busy, now);
+    if (slots.length) days.push({ date, count: slots.length, slots });
   }
   return days;
 }

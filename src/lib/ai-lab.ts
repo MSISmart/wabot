@@ -47,7 +47,7 @@ const offeredDays: StudentContext = {
 const students = ["דני כהן", "שירה לוי", "יוסי אברהם", "רונית מזרחי", "דני לוי"];
 
 // ---------- expectations ----------
-type Want = string | number | null | (string | number | null)[] | { has: string } | "set";
+type Want = string | number | boolean | null | (string | number | null)[] | { has: string } | "set";
 type Case = { id: string; suite: "student" | "registration" | "instructor" | "business"; text: string; want: Record<string, Want>; run: (model: string) => Promise<Record<string, unknown> | null> };
 
 const st = (id: string, text: string, want: Record<string, Want>, ctx = empty): Case =>
@@ -213,6 +213,14 @@ export const CASES: Case[] = [
   biz("hb8", "שלומי? 😂", { intent: "smalltalk" }),
   biz("hb9", "אפשר לבוא עם הילד שלי בן 4?", { intent: "human" }),
   biz("hb10", "תודה, נתראה מחר!", { intent: "smalltalk" }),
+
+  // ---------- receptionist: preferences in the middle of booking (the real test chat, Dec 2026) ----------
+  biz("r1", "אני רוצה כזה תספורת יפה וכמה היא עולה?", { intent: ["book", "question"], serviceId: "s-cut", answer: { has: "80" } }, "לקוח: לקבוע תור\nהעסק: לאיזה שירות לקבוע? [אפשרויות: תספורת גבר | תספורת + זקן | צבע]"),
+  biz("r2", "הכי קרוב שאפשר", { intent: "book", soonest: true }, "לקוח: תספורת פשוט\nהעסק: מתי נוח לך? [אפשרויות: יום ב׳ 7/12 | יום ג׳ 8/12 | יום ד׳ 9/12]"),
+  biz("r3", "כזה בצהריים נראלי", { intent: "book", part: "noon", time: null }, "לקוח: הכי קרוב שאפשר\nהעסק: התור הכי קרוב שיש לי הוא היום ב-11:00, ויש גם 11:30 ו-12:00. מה מתאים לך? [אפשרויות: 11:00 | 11:30 | 12:00]"),
+  biz("r4", "תספורת מחר בבוקר", { intent: "book", serviceId: "s-cut", date: "2026-12-08", part: "morning" }),
+  biz("r5", "יש משהו בערב?", { intent: "book", part: "evening" }, "העסק: ביום רביעי 9/12 יש לי פנוי מ-9:00 ועד 16:30. איזו שעה נוחה לך?"),
+  biz("r6", "מתי הכי מוקדם שיש לצבע?", { intent: "book", serviceId: "s-color", soonest: true }),
 ];
 
 function check(got: Record<string, unknown> | null, want: Record<string, Want>) {
