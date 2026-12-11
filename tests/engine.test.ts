@@ -311,11 +311,11 @@ describe("other templates and AI", () => {
     expect(m.text).toContain("סגורים");
 
     // 3) question gets an answer and then the menu
-    setAiOverride(async () => ({ intent: "question", answer: "אנחנו ברחוב הרצל 10." }));
+    setAiOverride(async () => ({ intent: "question", answer: "יש חניה כחול-לבן ברחוב." }));
     const w3 = newUser();
-    m = await say(w3, "איפה אתם נמצאים בדיוק?");
+    m = await say(w3, "יש חניה ליד המספרה?");
     expect(rows(m)).toEqual(["book", "mine", "info", "human"]);
-    expect(m.text).toContain("אנחנו ברחוב הרצל 10.");
+    expect(m.text).toContain("יש חניה כחול-לבן ברחוב.");
     expect(m.text).toContain("במה עוד אפשר לעזור");
 
     // 4) AI failure falls back to the normal menu

@@ -29,7 +29,7 @@ export async function scheduleReminder(business: Business, appt: Appointment, no
   });
 }
 
-export async function cancelAppointment(business: Business, appointmentId: string, by: "customer" | "business") {
+export async function cancelAppointment(business: Business, appointmentId: string, by: "customer" | "business" | "moved") {
   const db = await getDb();
   const [appt] = await db.update(schema.appointments).set({ status: "cancelled" })
     .where(and(eq(schema.appointments.id, appointmentId), eq(schema.appointments.businessId, business.id)))
@@ -39,7 +39,7 @@ export async function cancelAppointment(business: Business, appointmentId: strin
     .where(and(eq(schema.jobs.status, "pending"), sql`${schema.jobs.payload}->>'appointmentId' = ${appointmentId}`));
   if (by === "customer") {
     await notifyOwner(business, `תור בוטל ❌\n${appt.customerName} (${appt.customerPhone})\n${appt.serviceName}, ${fmtDateTime(appt.startAt, business.timezone)}`);
-  } else {
+  } else if (by === "business") {
     await logEvent(business.id, "info", "appointment_cancelled", `תור בוטל מהפאנל: ${appt.customerName}, ${fmtDateTime(appt.startAt, business.timezone)}`);
   }
   return appt;
