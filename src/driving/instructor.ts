@@ -92,7 +92,8 @@ function staticCommand(text: string, now: DateTime): InstructorCmd | null {
   if (/^(עזרה|פקודות|help|\?)$/.test(t)) return { ...base, command: "help" };
   if ((m = text.trim().match(/^שלח לכולם\s*:\s*([\s\S]+)/))) return { ...base, command: "broadcast", text: m[1].trim() };
   if ((m = text.trim().match(/^שלח ל\s*([^:]+):\s*([\s\S]+)/))) return { ...base, command: "message", student: m[1].trim(), text: m[2].trim() };
-  if ((m = t.match(/^(?:אשר|תאשר|לאשר)(?: את)? (.+)/))) return { ...base, command: "approve", student: m[1].replace(/\s*(בבקשה|תודה)$/, "") };
+  if (/^(אשר|תאשר|לאשר|תאשרי)$/.test(t)) return { ...base, command: "approve", student: "" };
+  if ((m = t.match(/^(?:אשר|תאשר|לאשר|תאשרי)(?: את)? (.+)/))) return { ...base, command: "approve", student: m[1].replace(/\s*(בבקשה|תודה)$/, "") };
   if ((m = t.match(/^(?:דחה|דחי|לדחות) (.+)/))) return { ...base, command: "reject", student: m[1] };
   if (/^(מי חייב|חובות|חייבים|מי לא שילם)/.test(t)) return { ...base, command: "debts" };
   if (/^הכנסות/.test(t)) return { ...base, command: "income" };
@@ -165,6 +166,15 @@ export async function handleInstructor(c: Ctx, inbs: Inbound[]) {
   const needsStudent = ["approve", "reject", "book", "cancel", "no_show", "payment", "student", "message", "passed"].includes(cmd.command);
   if (!needsStudent) return runOrConfirm(c, cmd, undefined, people, fromAI);
 
+  // "תאשר אותו" right after a registration alert: with exactly one student waiting, that is who he means.
+  if ((cmd.command === "approve" || cmd.command === "reject") && (!cmd.student || /^(אותו|אותה|אותם|אותן|אותו בבקשה|אותה בבקשה|את זה|את הזה|אותו תודה|את התלמיד|את התלמידה|את החדש|את החדשה|החדש|החדשה)$/.test(norm(cmd.student)))) {
+    const waiting = people.filter((p) => p.status === "pending_approval");
+    if (waiting.length === 1) return runOrConfirm(c, { ...cmd, student: fullName(waiting[0]) }, waiting[0], people, fromAI);
+    if (!waiting.length) return c.text("אין כרגע תלמידים שמחכים לאישור.");
+    cmd.student = "";
+    await setPending(c, { cmd, at: Date.now(), fromAI });
+    return c.list(`יש ${waiting.length} תלמידים שמחכים לאישור. את מי ${cmd.command === "approve" ? "לאשר" : "לדחות"}?`, "תלמידים", waiting.slice(0, 10).map((x) => ({ id: `pick:${x.id}`, title: fullName(x).slice(0, 24), description: x.phone })));
+  }
   const pool = cmd.command === "approve" || cmd.command === "reject" ? people.filter((p) => p.status === "pending_approval").concat(people.filter((p) => p.status !== "pending_approval")) : people;
   const sp = splitName(cmd.student ?? "", cmd.command === "approve" || cmd.command === "reject" ? pool.filter((p) => p.status === "pending_approval").length ? pool.filter((p) => p.status === "pending_approval") : pool : pool);
   const matches = sp.matches.length ? sp.matches : matchByName(cmd.student ?? "", pool);
@@ -244,14 +254,14 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
       const to = cmd.command === "block" && isHHMM(cmd.time_to) ? DateTime.fromISO(`${date}T${cmd.time_to}`, { zone: tz }) : day.endOf("day");
       await db.insert(schema.blocks).values({ businessId: c.b.id, startAt: from.toJSDate(), endAt: to.toJSDate(), reason: cmd.command === "dayoff" ? "יום חופש" : "" });
       const clash = (await lessonsBetween(c.b, from.toJSDate(), to.toJSDate())).filter(({ l }) => l.status === "booked" && l.endAt > from.toJSDate());
-      const what = cmd.command === "dayoff" ? `כל ${DAY_WORD(date, tz)}` : `${DAY_WORD(date, tz)} ${from.toFormat("HH:mm")}–${to.toFormat("HH:mm")}`;
+      const what = cmd.command === "dayoff" ? `את כל ${DAY_WORD(date, tz)}` : `${DAY_WORD(date, tz)} ${from.toFormat("HH:mm")}–${to.toFormat("HH:mm")}`;
       return c.text(`חסמתי ${what} 🚫${clash.length ? `\n⚠️ יש בזמן הזה ${clash.length} שיעורים שכבר נקבעו: ${clash.map(({ s: x }) => fullName(x)).join(", ")}. החסימה לא מבטלת אותם. לביטול: בטל ל<שם> ${day.toFormat("d/M")}` : ""}`);
     }
     case "unblock": {
       const date = isISODate(cmd.date) ? cmd.date : c.now.toISODate()!;
       const day = DateTime.fromISO(date, { zone: tz });
       const del = await db.delete(schema.blocks).where(and(eq(schema.blocks.businessId, c.b.id), gte(schema.blocks.startAt, day.startOf("day").toJSDate()), lt(schema.blocks.startAt, day.endOf("day").toJSDate()))).returning();
-      return c.text(del.length ? `הסרתי ${del.length} חסימות ב${DAY_WORD(date, tz)} ✅` : `אין חסימות ב${DAY_WORD(date, tz)}.`);
+      return c.text(del.length ? `${del.length === 1 ? "הסרתי את החסימה" : `הסרתי ${del.length} חסימות`} ב${DAY_WORD(date, tz)} ✅` : `אין חסימות ב${DAY_WORD(date, tz)}.`);
     }
 
     case "book": {

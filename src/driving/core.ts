@@ -143,6 +143,22 @@ export function freeSlots(b: Business, dateISO: string, units: number, busy: Bus
   return [...out].sort();
 }
 
+/**
+ * May a lesson start at exactly this time? The free-slot lists use a 20-minute grid, but a student who asks for
+ * 10:30 on a free morning gets 10:30: inside the hours, far enough ahead, not too far. (Clashes are checked apart.)
+ */
+export function startAllowed(b: Business, dateISO: string, time: string, units: number, now: DateTime): boolean {
+  const st = settingsOf(b);
+  const start = DateTime.fromISO(`${dateISO}T${time}`, { zone: b.timezone });
+  if (!start.isValid) return false;
+  if (start.startOf("day") > now.setZone(b.timezone).startOf("day").plus({ days: st.maxDaysAhead })) return false;
+  if (start < now.plus({ hours: st.minLeadHours })) return false;
+  const end = start.plus({ minutes: unitsToMinutes(b, units) });
+  if (end.toISODate() !== start.toISODate() && end.toFormat("HH:mm") !== "00:00") return false;
+  const endT = end.toFormat("HH:mm") === "00:00" ? "24:00" : end.toFormat("HH:mm");
+  return hoursFor(b, dateISO).ranges.some(([from, to]) => time >= from && endT <= to);
+}
+
 export async function slotsOn(b: Business, dateISO: string, units: number, now: DateTime = nowIn(b), exceptLessonId?: string) {
   const day = DateTime.fromISO(dateISO, { zone: b.timezone });
   const busy = await busyBetween(b, day.startOf("day").toJSDate(), day.endOf("day").toJSDate(), exceptLessonId);
@@ -179,6 +195,31 @@ export async function studentRuleCheck(b: Business, student: Student, dateISO: s
   return null;
 }
 
+/** Days the student can't book on any more (they already have the most lessons a day allows), so no list offers them. */
+export async function fullDays(b: Business, student: Student, exceptLessonId?: string): Promise<Set<string>> {
+  const st = settingsOf(b);
+  if (st.maxLessonsPerDay <= 0) return new Set();
+  const db = await getDb();
+  const future = await db.select({ id: schema.lessons.id, s: schema.lessons.startAt }).from(schema.lessons).where(and(
+    eq(schema.lessons.studentId, student.id), eq(schema.lessons.status, "booked"), gt(schema.lessons.startAt, new Date()),
+  ));
+  const count = new Map<string, number>();
+  for (const l of future) if (l.id !== exceptLessonId) {
+    const d = DateTime.fromJSDate(l.s, { zone: b.timezone }).toISODate()!;
+    count.set(d, (count.get(d) ?? 0) + 1);
+  }
+  return new Set([...count].filter(([, n]) => n >= st.maxLessonsPerDay).map(([d]) => d));
+}
+
+/** Is exactly this time free on this day (on the 20-minute grid or not)? */
+export async function timeFreeOn(b: Business, dateISO: string, time: string, units: number, now: DateTime, exceptLessonId?: string) {
+  if (!startAllowed(b, dateISO, time, units, now)) return false;
+  const start = DateTime.fromISO(`${dateISO}T${time}`, { zone: b.timezone });
+  const end = start.plus({ minutes: unitsToMinutes(b, units) });
+  const busy = await busyBetween(b, start.startOf("day").toJSDate(), start.endOf("day").toJSDate(), exceptLessonId);
+  return !busy.some((x) => start.toMillis() < x.e && end.toMillis() > x.s);
+}
+
 /**
  * Books a lesson. A per-business transaction lock makes "check free, then insert" atomic,
  * so two students tapping the same slot at the same moment can never both get it.
@@ -200,8 +241,7 @@ export async function bookLesson(b: Business, input: {
     const clash = busy.some((x) => start.toMillis() < x.e && end.toMillis() > x.s);
     if (clash) return { ok: false as const, reason: "taken" as const, message: "השעה הזאת כבר תפוסה" };
     if (!input.ignoreHours) {
-      const free = freeSlots(b, input.dateISO, input.units, busy, input.now ?? nowIn(b));
-      if (!free.includes(input.time)) return { ok: false as const, reason: "rules" as const, message: "השעה לא בתוך שעות הפעילות" };
+      if (!startAllowed(b, input.dateISO, input.time, input.units, input.now ?? nowIn(b))) return { ok: false as const, reason: "rules" as const, message: "השעה לא בתוך שעות הפעילות" };
     }
     const [lesson] = await tx.insert(schema.lessons).values({
       businessId: b.id, studentId: input.student.id, kind: input.kind ?? "lesson", startAt: start.toJSDate(), endAt: end.toJSDate(),

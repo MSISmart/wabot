@@ -1,6 +1,6 @@
 import { DateTime } from "luxon";
 import { DAY_NAMES } from "@/lib/time";
-import { parseDay, parseTime } from "@/lib/time";
+import { hourWordsToDigits, parseDay, parseTime } from "@/lib/time";
 
 export const norm = (s: string) => s.trim().replace(/[״"׳'`]/g, "").replace(/[!?.,;:()]/g, " ").replace(/\s+/g, " ");
 
@@ -26,9 +26,39 @@ export function parseUnits(t: string): number | null {
   return null;
 }
 
+const TIME_MINUTES = /^(00|15|20|30|40|45|50)$/;
+/** "16.12" is a date and "10.20" a time: a dotted pair becomes d/m only when it reads as a date. */
+export const dotDatesToSlash = (s: string) =>
+  s.replace(/(?<![\d:.])(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?(?![\d:.])/g, (m, a: string, b: string, y?: string) =>
+    y || (!TIME_MINUTES.test(b) && +b >= 1 && +b <= 12 && +a >= 1 && +a <= 31) ? `${a}/${b}${y ? `/${y}` : ""}` : m);
+
+/**
+ * The times in a message, read from its own text: norm() turns "10:20" into "10 20" (which reads as 10:00), and
+ * numbers that are dates, counts or amounts ("16/12", "3 ימים", "2 שיעורים", "180 ₪") are not times.
+ */
+export function parseTimes(text: string): { time: string | null; after: string | null; before: string | null } {
+  const t = hourWordsToDigits(dotDatesToSlash(text.replace(/[״"׳'`]/g, "")))
+    .replace(/(?<![\d:])\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?(?![\d:])/g, " ")
+    .replace(/\d+(?:\.\d)?\s*(?:שיעורים|שיעור|ימים|יום|שבועות|שבוע|דקות|דק|שעות|₪|שח|שקל|שקלים)/g, " ");
+  const a = t.match(/(?:אחרי|מאוחר מ-?|החל מ-?)\s*(.+)/);
+  const after = a ? parseTime(a[1]) : null;
+  const bm = after ? null : t.match(/(?:לפני|עד)\s*(.+)/);
+  const before = bm ? parseTime(bm[1]) : null;
+  const time = !after && !before && /\d/.test(t) ? parseTime(t) : null;
+  return { time, after, before };
+}
+
+/** A message that is only a time: "17:00", "ב-5", "בשבע וחצי בבוקר". */
+export function isBareTime(text: string) {
+  const t = hourWordsToDigits(text.trim().replace(/[״"׳'`]/g, "")).replace(/[!?,]/g, " ")
+    .replace(/(^|\s)(בשעה|לשעה|ב-?|ל-?|בבוקר|בערב|בצהריים|בלילה|אחהצ|אחרי הצהריים|אחר הצהריים|וחצי|ורבע|בדיוק|בערך|סביבות|בסביבות|אפשר|בבקשה)(?=\s|$)/g, " ")
+    .replace(/\s+/g, " ").trim();
+  return /^(ב-?|ל-?)?\d{1,2}([:.]\d{2})?$/.test(t);
+}
+
 /** Days, including the relative forms people use: "עוד שבועיים", "בעוד 3 ימים", "שבוע הבא ביום שני". */
 export function parseDate(text: string, now: DateTime): string | null {
-  const t = norm(text);
+  const t = norm(dotDatesToSlash(text));
   const rel = t.match(/(?:עוד|בעוד)\s*(\d+)?\s*(שבועיים|שבוע|ימים|יום)/);
   if (rel) {
     const n = rel[1] ? +rel[1] : 1;

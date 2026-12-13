@@ -76,7 +76,11 @@ async function dailySummary(b: Business, now: Date) {
   const st = settingsOf(b);
   if (!st.dailySummaryAt) return 0;
   const local = DateTime.fromJSDate(now, { zone: b.timezone });
-  if (local.toFormat("HH:mm") < st.dailySummaryAt || local.weekday === 6) return 0;
+  // Not on Friday night or during Shabbat. Saturday's summary (for Sunday) waits until Shabbat is over.
+  const at = st.quietShabbat && local.weekday === 6 && st.dailySummaryAt < "21:00" ? "21:00" : st.dailySummaryAt;
+  if (local.toFormat("HH:mm") < at) return 0;
+  if (st.quietShabbat && local.weekday === 5 && local.hour >= 15) return 0;
+  if (!st.quietShabbat && local.weekday === 6 && local.hour < 20) return 0;
   const db = await getDb();
   // Once per local day: the day is stored on the event, so a late cron run can't send it twice.
   const day = local.toISODate()!;

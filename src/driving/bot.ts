@@ -5,16 +5,16 @@ import type { Business, Contact, Conversation, FlowState, Lesson, Student } from
 import { deliver } from "@/engine/deliver";
 import type { Inbound, OutMsg } from "@/engine/types";
 import { logEvent } from "@/lib/log";
-import { parseTime } from "@/lib/time";
 import { fixWeekday, transcript } from "@/lib/llm";
 import { aiRegistration, aiStudentIntent, drivingAiOn, type RegFields, type StudentContext, type StudentIntent } from "./ai";
 import {
   balanceOf, bookLesson, encryptId, fullName, lessonsTowardTest, nowIn, openDays, settingsOf, slotsOn, studentRuleCheck,
-  upcomingLessons, validIsraeliId, hoursFor,
+  upcomingLessons, validIsraeliId, hoursFor, fullDays, timeFreeOn,
 } from "./core";
 import { handleInstructor, isInstructor } from "./instructor";
 import { alertInstructor } from "./notify";
-import { DAY_PARTS, DAY_WORD, norm, parseDate, parseDayPart, parseUnits, type DayPart } from "./parse";
+import { hoursText } from "@/lib/defaults";
+import { DAY_PARTS, DAY_WORD, isBareTime, norm, parseDate, parseDayPart, parseTimes, parseUnits, type DayPart } from "./parse";
 
 const FLOW_TTL = 3 * 3600_000;
 // Note: JavaScript's \b does not treat Hebrew letters as word characters, so word ends are spelled out.
@@ -139,7 +139,10 @@ async function registration(c: Ctx, s: Student, text: string, media: Inbound[], 
       return c.text("אין בעיה 🙂 ככה זה עובד:\n1. מגישים באתר משרד התחבורה בקשה לרישיון והצהרת בריאות, ומקבלים SMS ראשון.\n2. מצטלמים ועושים בדיקת עיניים באחת מתחנות הצילום.\n3. מגיע SMS שני שמאשר להתחיל שיעורים מעשיים.\nכשיגיעו, שלח לי צילומי מסך ונמשיך. בינתיים אפשר לשאול אותי כל שאלה.");
     }
     // ID numbers are checked by code (check digit), never by the AI
-    const digits = text.replace(/[\s-]/g, "").match(/\d{5,10}/)?.[0];
+    // A 10-digit answer that starts with 0 is a 9-digit ID with an extra leading zero (a real case: "0329817704").
+    let digits = text.replace(/[\s-]/g, "").match(/\d{5,12}/)?.[0];
+    if (asking === "id" && digits && digits.length > 9 && digits.replace(/^0+/, "").length <= 9) digits = digits.replace(/^0+/, "");
+    if (!digits && asking === "id" && /^\d{1,4}$/.test(text.replace(/[\s-]/g, ""))) problem = "מספר תעודת זהות הוא 9 ספרות (כולל ספרת הביקורת). אפשר לבדוק ולשלוח שוב, או לשלוח תמונה של התעודה.";
     const setId = (d: string) => {
       if (validIsraeliId(d)) Object.assign(patch, { idNumberEnc: encryptId(d.padStart(9, "0")), idLast4: d.slice(-4), idStatus: "pending" as const });
       else if (asking === "id") problem = d.length > 9
@@ -237,15 +240,25 @@ async function pendingApproval(c: Ctx, s: Student, text: string, media: Inbound[
 // =====================================================================================
 // active students
 // =====================================================================================
-function staticIntent(t: string): StudentIntent["intent"] | null {
-  if (/כמה (אני )?(חייב|צריך לשלם|נשאר לשלם)|יתרה|מה החוב|כמה שילמתי|חשבון/.test(t)) return "balance";
-  if (/כמה שיעורים|כמה נשאר (לי )?(עד|ל)ה?טסט|כמה עשיתי/.test(t)) return "lesson_count";
-  if (/מתי (ה)?שיעור (ה)?הבא|השיעור הבא שלי|מתי יש לי שיעור|מה השיעורים שלי|התורים שלי/.test(t)) return "next_lesson";
-  if (/לבטל|ביטול|תבטל|בטל |לא אוכל להגיע|לא אגיע|לא יכול להגיע|להזיז|לדחות|לשנות (את )?(ה)?שיעור/.test(t)) return "cancel";
-  if (/מתי (אתה |את )?פנוי|מתי יש מקום|יש (לך )?מקום|מה פנוי|זמינות|מה יש פנוי|יש זמן/.test(t) && !/תקבע|לקבוע|קבע/.test(t)) return "availability";
-  if (/תקבע|לקבוע|קבע לי|אפשר שיעור|רוצה שיעור|שיעור (ב|ל)|תור/.test(t)) return "book";
-  if (/לדבר עם|נציג|בן אדם|תתקשר|שיחזור אלי/.test(t)) return "human";
-  if (/^(היי|הי|שלום|תודה|תודה רבה|אוקי|אוקיי|סבבה|מעולה|בסדר|👍|🙏)$/.test(t)) return "greeting" as StudentIntent["intent"];
+type StaticIntent = StudentIntent["intent"] | "greeting" | "thanks" | "price" | "policy" | "hours" | "unsuitable";
+/** Rule-based understanding, used when the AI is off or failed. Order matters: the more specific asks come first. */
+export function staticIntent(t: string): StaticIntent | null {
+  const short = t.split(" ").length <= 4;
+  if (/(לא (נוח|מתאים|מסתדר|טוב) לי|לא מתאימה לי|לא מסתדרת לי)/.test(t) && /(שעה|שיעור|תור|יום|זמן|מועד)/.test(t)) return "unsuitable"; // before "לא משנה": "לא משנה, לא נוח לי השעה" moves the lesson
+  if (/^(לא משנה|עזוב|עזבי|עזוב את זה|אחר כך|אחכ|לא צריך|לא עכשיו|אני אחשוב|אחשוב על זה|נדבר אחר כך)( |$)/.test(t)) return "decline";
+  if (/לדבר עם|נציג|בן אדם|תתקשר|תתקשרי|שיחזור אלי|שיתקשר|תחזור אלי/.test(t)) return "human";
+  if (/כמה (אני )?(חייב|צריך לשלם|נשאר לשלם|שילמתי)|יתרה|מה החוב|חוב שלי|חשבון שלי|מצב (ה)?תשלומים/.test(t)) return "balance";
+  if (/כמה (עולה|זה עולה|עולים|כסף)|מחיר|עלות|מה התעריף|כמה זמן (נמשך|לוקח)? ?(ה)?שיעור|כמה דקות|כמה זמן שיעור/.test(t)) return "price";
+  if (/עד מתי (אפשר|ניתן|מותר) (לבטל|להזיז)|מדיניות ביטול|כמה זמן מראש (לבטל|להזיז)/.test(t)) return "policy";
+  if (/שעות (ה)?פעילות|באיזה שעות|באילו שעות|אילו ימים אתה עובד|באיזה ימים|עד מתי אתה עובד|מתי אתה עובד/.test(t)) return "hours";
+  if (/כמה שיעורים|כמה נשאר (לי )?(עד|ל)ה?טסט|כמה עשיתי|מתי (אני )?(יכול|אוכל|אפשר) (לגשת |ללכת )?(ל)?טסט|מתי (ה)?טסט/.test(t)) return "lesson_count";
+  if (/מתי (ה)?שיעור (ה)?הבא|השיעור הבא שלי|מתי יש לי שיעור|מה השיעורים שלי|התורים שלי|השיעורים שלי|מתי אני (נוהג|נוהגת)/.test(t)) return "next_lesson";
+  if (/להזיז|לדחות|להעביר|להקדים|לשנות (את )?(ה)?(שיעור|שעה|יום|תור)|להחליף (את )?(ה)?(שיעור|שעה|יום|תור)|במקום (ה)?(שיעור|תור)/.test(t)) return "reschedule";
+  if (/לבטל|ביטול|תבטל|תבטלי|בטל |^בטל$|לא אוכל להגיע|לא אגיע|לא יכול להגיע|לא יכולה להגיע|לא אהיה|חולה/.test(t)) return "cancel";
+  if (/מתי (אתה |את )?פנוי|מתי יש מקום|יש (לך )?מקום|מה פנוי|זמינות|מה יש פנוי|יש זמן|מה יש (ב|ל)/.test(t) && !/תקבע|לקבוע|קבע/.test(t)) return "availability";
+  if (/תקבע|תקבעי|לקבוע|קבע לי|אפשר שיעור|רוצה שיעור|בא לי שיעור|שיעור (ב|ל)|תור|שיעור כפול|כפול (ב|ל)/.test(t)) return "book";
+  if (short && /^(היי|הי|שלום|אהלן|הלו|מה נשמע|מה קורה|מה המצב|בוקר טוב|ערב טוב|צהריים טובים|יו)( |$)/.test(t)) return "greeting";
+  if (short && /^(תודה|תודה רבה|תנקס|אוקי|אוקיי|אוקיי תודה|אוקי תודה|סבבה|מעולה|בסדר|יופי|אחלה|מגניב|👍|🙏|❤️|😊|🙂|קיבלתי|הבנתי|ok|okay)( |$)/i.test(t)) return "thanks";
   return null;
 }
 
@@ -291,13 +304,22 @@ async function active(c: Ctx, s: Student, text: string, reply?: string) {
     if (reply === "act:book") return booking(c, s, {});
     if (reply === "act:later") { await setFlow(s, "idle"); return c.text("אין בעיה. כשתרצה, פשוט כתוב לי מתי נוח לך 🙂"); }
     if (reply === "act:other") return booking(c, s, { moveFrom: fd.moveFrom, units: fd.units });
-    if (reply.startsWith("day:")) return booking(c, s, { ...fd, date: reply.slice(4), time: null });
-    if (reply.startsWith("slot:")) { const [, date, hh, mm] = reply.split(":"); return booking(c, s, { ...fd, date, time: `${hh}:${mm}` }); }
+    // Day and slot rows carry the lesson length and the lesson being moved, so a late tap (after the flow expired)
+    // still books the right length and moves instead of adding a second lesson.
+    if (reply.startsWith("day:")) {
+      const [, date, u, mv] = reply.split(":");
+      return booking(c, s, { ...fd, ...tapExtras(u, mv), date, time: fd.time && !fd.date ? fd.time : null, browse: false });
+    }
+    if (reply.startsWith("slot:")) { const [, date, hh, mm, u, mv] = reply.split(":"); return booking(c, s, { ...fd, ...tapExtras(u, mv), date, time: `${hh}:${mm}` }); }
     if (reply === "more:days") return booking(c, s, { ...fd, date: null, page: (fd.page ?? 0) + 1 });
     if (reply.startsWith("cancel:")) return cancelLesson(c, s, reply.slice(7));
     if (reply.startsWith("move:")) return startMove(c, s, reply.slice(5), ((s.flow?.data as { wish?: BookData } | undefined)?.wish ?? {}));
     if (reply === "keep") { await setFlow(s, "idle"); return c.text("מעולה, השיעור נשאר כמו שהוא 👍"); }
-    if (reply.startsWith("rem:ok:")) return c.text("מעולה, נתראה! 🚗");
+    if (reply.startsWith("rem:ok:")) {
+      const l = await ownLesson(s, reply.slice(7));
+      if (!l || l.status !== "booked") return c.text("השיעור הזה כבר לא קבוע. רוצה לקבוע מועד חדש? כתוב לי מתי נוח לך 🙂");
+      return c.text("מעולה, נתראה! 🚗");
+    }
     if (reply.startsWith("rem:no:")) return cancelLesson(c, s, reply.slice(7));
   }
   if (!t) return c.text("קיבלתי 👍");
@@ -318,6 +340,10 @@ async function act(c: Ctx, s: Student, ai: StudentIntent, text: string): Promise
   const t = norm(text);
   ai = { ...ai, date: fixWeekday(ai.date, text, c.now) };
   const fd = (s.flow?.flow === "booking" ? s.flow.data : {}) as BookData;
+  // "לא נוח לי השעה" about a lesson they have is a wish to move it, not "never mind" (a real conversation, Dec 3).
+  if (["decline", "unclear", "smalltalk"].includes(ai.intent) && staticIntent(t) === "unsuitable" && (await upcomingLessons(s.id)).length) {
+    return reschedule(c, s, { ...ai, intent: "reschedule", reply: null }, text);
+  }
   switch (ai.intent) {
     case "book": case "availability": {
       const d: BookData = { ...fd };
@@ -334,10 +360,7 @@ async function act(c: Ctx, s: Student, ai: StudentIntent, text: string): Promise
     case "cancel": {
       const up = await upcomingLessons(s.id);
       const pick = ai.lesson_date ? up.filter((l) => lessonDay(c, l) === ai.lesson_date) : [];
-      if (pick.length === 1) {
-        await setFlow(s, "cancelling", { lessonId: pick[0].id });
-        return c.buttons(`לבטל את השיעור ב${c.fmtLesson(pick[0])}?`, [{ id: `cancel:${pick[0].id}`, title: "כן, לבטל" }, { id: "keep", title: "לא, להשאיר" }]);
-      }
+      if (pick.length === 1) return confirmCancel(c, s, pick[0]);
       if (ai.lesson_date && up.length && !pick.length) await c.text(`אין לך שיעור ב${DAY_WORD(ai.lesson_date, c.tz)}.`);
       return cancelFlow(c, s);
     }
@@ -348,7 +371,12 @@ async function act(c: Ctx, s: Student, ai: StudentIntent, text: string): Promise
     case "human": return humanHandoff(c, s, text);
     case "smalltalk": return c.text(ai.reply || (/תודה/.test(t) ? "בכיף! 🙂" : `היי ${s.firstName}! 👋 אפשר לכתוב לי מתי נוח לך לשיעור, לבטל או להזיז שיעור, או לשאול כמה נשאר לשלם.`));
     case "decline": await setFlow(s, "idle"); return c.text(ai.reply || "אין בעיה 🙂 כשתרצה, פשוט כתוב לי.");
-    default: return ai.reply ? c.text(ai.reply) : menu(c, s);
+    default: {
+      // "unclear": the rules may still know it (a price, a policy); otherwise the AI's one clarifying question, or the menu.
+      const known = staticIntent(t);
+      if (known && !["book", "availability", "greeting", "thanks", "decline"].includes(known)) return activeStatic(c, s, text);
+      return ai.reply ? c.text(ai.reply) : menu(c, s);
+    }
   }
 }
 
@@ -358,32 +386,62 @@ async function activeStatic(c: Ctx, s: Student, text: string) {
   // continuing a booking conversation: "ביום שלישי" then "ב-5"
   if (s.flow?.flow === "booking") {
     const date = parseDate(text, c.now), dayPart = parseDayPart(t), units = parseUnits(t);
-    const after = /אחרי|מאוחר מ/.test(t) ? parseTime(t) : null;
-    const time = !after && /\d/.test(t.replace(/\d{1,2}[./-]\d{1,2}/, "")) ? parseTime(t.replace(/\d{1,2}[./-]\d{1,2}/, "")) : null;
+    const { time, after, before } = parseTimes(text);
     const anyIntent = staticIntent(t);
-    if ((date || time || dayPart || after || units) && (!anyIntent || anyIntent === "book" || anyIntent === "availability")) {
+    if ((date || time || dayPart || after || before || units) && (!anyIntent || anyIntent === "book" || anyIntent === "availability")) {
       const d = s.flow.data as BookData;
-      return booking(c, s, { ...d, ...(date ? { date } : {}), ...(time ? { time } : { time: date ? null : d.time }), ...(dayPart ? { dayPart } : {}), ...(after ? { after } : {}), ...(units ? { units } : {}) });
+      // A new range ("אחרי 4", "בערב") replaces a time picked before; a new exact time replaces the range.
+      const range = after || before || dayPart ? { after, before, dayPart, page: 0 } : time ? { after: null, before: null, dayPart: null } : {};
+      return booking(c, s, { ...d, ...(date ? { date } : {}), ...range, time: time ?? (date || after || before || dayPart ? null : d.time), ...(units ? { units } : {}) });
     }
   }
   let intent = staticIntent(t);
   const parsedDate = parseDate(text, c.now);
-  if (!intent && parsedDate) intent = "book";
+  // A short message that only says when ("ב-5", "אחרי 4", "בערב", "מחר") is a wish to book.
+  if (!intent && (parsedDate || isBareTime(text) || (t.split(" ").length <= 4 && (parseDayPart(t) || parseTimes(text).after || parseTimes(text).before)))) intent = "book";
   switch (intent) {
     case "book": case "availability": {
       const dayPart = parseDayPart(t);
-      const after = /אחרי/.test(t) ? parseTime(t) : null;
-      const time = !after && /\d/.test(t.replace(/\d{1,2}[./-]\d{1,2}/, "")) ? parseTime(t.replace(/\d{1,2}[./-]\d{1,2}/, "")) : null;
-      return booking(c, s, { date: parsedDate, time: intent === "availability" ? null : time, after, dayPart, units: parseUnits(t), browse: intent === "availability" });
+      const { time, after, before } = parseTimes(text);
+      return booking(c, s, { date: parsedDate, time: intent === "availability" ? null : time, after, before, dayPart, units: parseUnits(t), browse: intent === "availability" });
     }
-    case "cancel": return cancelFlow(c, s);
+    case "reschedule": case "unsuitable": {
+      const up = await upcomingLessons(s.id);
+      if (!up.length) return intent === "unsuitable" ? booking(c, s, {}) : c.text("אין לך שיעורים קבועים קדימה, אז אין מה להזיז. רוצה לקבוע? כתוב לי מתי נוח לך 🙂");
+      const onDay = parsedDate ? up.filter((l) => lessonDay(c, l) === parsedDate) : [];
+      return reschedule(c, s, { ...EMPTY_INTENT, intent: "reschedule", lesson_date: onDay.length === 1 ? parsedDate : null }, text);
+    }
+    case "cancel": {
+      const up = await upcomingLessons(s.id);
+      const onDay = parsedDate ? up.filter((l) => lessonDay(c, l) === parsedDate) : [];
+      if (onDay.length === 1) return confirmCancel(c, s, onDay[0]);
+      return cancelFlow(c, s);
+    }
+    case "decline": await setFlow(s, "idle"); return c.text("אין בעיה 🙂 כשתרצה, פשוט כתוב לי.");
     case "balance": return balanceReply(c, s);
     case "next_lesson": return nextLessons(c, s);
     case "lesson_count": return lessonCount(c, s);
     case "human": return humanHandoff(c, s, text);
-    case "greeting" as StudentIntent["intent"]: return c.text(/תודה/.test(t) ? "בכיף! 🙂" : `היי ${s.firstName}! 👋 אפשר לכתוב לי מתי נוח לך לשיעור, לבטל שיעור, או לשאול כמה נשאר לשלם.`);
+    case "price": return c.text(priceText(c));
+    case "policy": return c.text(`אפשר לבטל או להזיז לבד עד ${c.st.cancelMinHours} שעות לפני השיעור. אחרי זה צריך לדבר עם המורה.`);
+    case "hours": return c.text(`השעות שבהן אפשר לקבוע שיעורים:\n${hoursText(c.b.hours)}`);
+    case "thanks": return c.text("בכיף! 🙂");
+    case "greeting": return c.text(`היי ${s.firstName}! 👋 אפשר לכתוב לי מתי נוח לך לשיעור, לבטל או להזיז שיעור, או לשאול כמה נשאר לשלם.`);
     default: return menu(c, s);
   }
+}
+
+const EMPTY_INTENT: StudentIntent = { intent: "unclear", date: null, time: null, after: null, before: null, day_part: null, units: null, lesson_date: null, reply: null };
+function priceText(c: Ctx) {
+  const st = c.st;
+  const lines = [`שיעור (${st.unitMinutes} דק׳): ${nis(st.unitPrice)}`];
+  if (st.studentUnits.includes(200)) lines.push(`שיעור כפול (${st.unitMinutes * 2} דק׳): ${nis(st.unitPrice * 2)}`);
+  if (st.studentUnits.includes(150)) lines.push(`שיעור וחצי (${st.unitMinutes * 1.5} דק׳): ${nis(Math.round(st.unitPrice * 1.5))}`);
+  return `המחירים:\n${lines.join("\n")}`;
+}
+async function confirmCancel(c: Ctx, s: Student, l: Lesson) {
+  await setFlow(s, "cancelling", { lessonId: l.id });
+  return c.buttons(`לבטל את השיעור ב${c.fmtLesson(l)}?`, [{ id: `cancel:${l.id}`, title: "כן, לבטל" }, { id: "keep", title: "לא, להשאיר" }]);
 }
 
 export async function handleMenuReply(c: Ctx, s: Student, id: string) {
@@ -426,27 +484,63 @@ async function startMove(c: Ctx, s: Student, lessonId: string, wish: BookData) {
 type BookData = {
   date?: string | null; time?: string | null; after?: string | null; before?: string | null; dayPart?: DayPart | null;
   units?: number | null; browse?: boolean; page?: number; moveFrom?: string;
+  /** Not saved: the student was just told that the day had nothing in their range. */
+  rangeNoted?: boolean;
 };
+/** Extra fields written into day/slot row ids: ":<units>:<lesson being moved>". */
+const tapSuffix = (units: number, moveFrom?: string) => (units !== 100 || moveFrom ? `:${units}:${moveFrom ?? ""}` : "");
+function tapExtras(u?: string, mv?: string): BookData {
+  const out: BookData = {};
+  if (u && [100, 150, 200, 300].includes(+u)) out.units = +u;
+  if (mv && /^[0-9a-f-]{36}$/.test(mv)) out.moveFrom = mv;
+  return out;
+}
+async function ownLesson(s: Student, id: string) {
+  if (!/^[0-9a-f-]{36}$/.test(id)) return undefined;
+  const db = await getDb();
+  const [l] = await db.select().from(schema.lessons).where(and(eq(schema.lessons.id, id), eq(schema.lessons.studentId, s.id))).limit(1);
+  return l;
+}
 
-async function booking(c: Ctx, s: Student, d: BookData): Promise<unknown> {
+async function booking(c: Ctx, s: Student, dIn: BookData): Promise<unknown> {
+  const { rangeNoted, ...d0 } = dIn;
+  let d: BookData = d0;
   const st = c.st;
   let units = d.units ?? 100;
-  if (!d.moveFrom && !st.studentUnits.includes(units)) {
+  // A moved lesson keeps its length (the instructor may have set a long one); a student can't turn it into one.
+  const movingUnits = d.moveFrom ? (await ownLesson(s, d.moveFrom))?.units : undefined;
+  if (movingUnits && !st.studentUnits.includes(units)) units = movingUnits;
+  if (units !== movingUnits && !st.studentUnits.includes(units)) {
     await c.text(`${unitsLabel(units)} אפשר לתאם ישירות מול המורה. בינתיים אקבע לך ${unitsLabel(st.studentUnits[0] ?? 100)}.`);
     units = st.studentUnits[0] ?? 100;
   }
-  const rule = await studentRuleCheck(c.b, s, d.date ?? c.now.toISODate()!, d.moveFrom);
+  // Days the bot can never offer: one that already passed, or one beyond how far ahead students may book.
+  const today = c.now.toISODate()!;
+  const lastDay = c.now.plus({ days: st.maxDaysAhead }).toISODate()!;
+  if (d.date && d.date < today) {
+    await c.text(`${DAY_WORD(d.date, c.tz)} כבר עבר 🙂`);
+    d = { ...d, date: null, time: null };
+  } else if (d.date && d.date > lastDay) {
+    await c.text(`אפשר לקבוע עד ${aheadLabel(st.maxDaysAhead)} קדימה, כלומר עד ${DAY_WORD(lastDay, c.tz)}.`);
+    d = { ...d, date: null, time: null };
+  }
+  const rule = await studentRuleCheck(c.b, s, d.date ?? today, d.moveFrom);
   if (rule?.startsWith("max:")) { await setFlow(s, "idle"); return c.text(`יש לך כבר ${rule.slice(4)} שיעורים קבועים קדימה, וזה המקסימום. אחרי השיעור הבא אפשר לקבוע עוד 🙂`); }
-  if (rule?.startsWith("day:") && d.date) { await setFlow(s, "booking", { ...d, units, date: null, time: null }); return c.text(`יש לך כבר שיעור ב${DAY_WORD(d.date, c.tz)}. איזה יום אחר נוח לך?`); }
+  if (rule?.startsWith("day:") && d.date) {
+    await setFlow(s, "booking", { ...d, units, date: null, time: null });
+    return c.text(`יש לך כבר שיעור ב${DAY_WORD(d.date, c.tz)}, ואפשר שיעור אחד ביום. איזה יום אחר נוח לך?`);
+  }
   if (rule === "notActive") return c.text("עוד אי אפשר לקבוע שיעור, הפרטים שלך אצל המורה לאישור ⏳");
 
   const range = d.dayPart ? DAY_PARTS[d.dayPart] : null;
   const fits = (slots: string[]) => slots.filter((t) => (!d.after || t >= d.after) && (!d.before || t < d.before) && (!range || (t >= range[0] && t < range[1])));
   const partLabel = d.after ? ` אחרי ${d.after}` : d.before ? ` לפני ${d.before}` : d.dayPart ? { morning: " בבוקר", noon: " בצהריים", afternoon: " אחה״צ", evening: " בערב" }[d.dayPart] : "";
+  const sfx = tapSuffix(units, d.moveFrom);
   const db = await getDb();
 
   if (d.date && d.time) {
     const [old] = d.moveFrom ? await db.select().from(schema.lessons).where(eq(schema.lessons.id, d.moveFrom)).limit(1) : [];
+    if (old && (old.status !== "booked" || old.startAt < new Date())) { await setFlow(s, "idle"); return c.text("השיעור שרצית להזיז כבר לא קבוע, אז אין מה להזיז. רוצה לקבוע שיעור חדש? כתוב לי מתי נוח לך 🙂"); }
     const r = await bookLesson(c.b, { student: s, dateISO: d.date, time: d.time, units, source: "bot", now: c.now, replaces: d.moveFrom, pickup: old?.pickup || undefined });
     if (r.ok) {
       await setFlow(s, "idle");
@@ -456,17 +550,20 @@ async function booking(c: Ctx, s: Student, d: BookData): Promise<unknown> {
         return;
       }
       const first = (await db.select({ id: schema.lessons.id }).from(schema.lessons).where(eq(schema.lessons.studentId, s.id))).length === 1;
-      await c.text(`נקבע ✅ ${c.fmtLesson(r.lesson)}.\n📍 איסוף מ${r.lesson.pickup || `${s.street} ${s.houseNumber}, ${s.city}`}\n${first ? "בהצלחה בשיעור הראשון! " : ""}אשלח תזכורת לפני. לביטול פשוט כתוב לי.`);
+      await c.text(`נקבע ✅ ${c.fmtLesson(r.lesson)}.\n📍 איסוף מ${r.lesson.pickup || `${s.street} ${s.houseNumber}, ${s.city}`}\n${first ? "בהצלחה בשיעור הראשון! " : ""}אשלח תזכורת לפני. לביטול או הזזה פשוט כתוב לי.`);
       if (st.notifyOnBooking) await alertInstructor(c.b, `שיעור חדש 📅 ${fullName(s)}: ${c.fmtLesson(r.lesson)}`);
       return;
     }
     const all = await slotsOn(c.b, d.date, units, c.now, d.moveFrom);
-    const near = all.sort((a, b) => Math.abs(toMin(a) - toMin(d.time!)) - Math.abs(toMin(b) - toMin(d.time!))).slice(0, 6).sort();
+    const near = [...all].sort((a, b) => Math.abs(toMin(a) - toMin(d.time!)) - Math.abs(toMin(b) - toMin(d.time!))).slice(0, 6).sort();
     const closed = hoursFor(c.b, d.date).closedReason;
+    const earliest = c.now.plus({ hours: st.minLeadHours });
+    const tooSoon = DateTime.fromISO(`${d.date}T${d.time}`, { zone: c.tz }) < earliest;
+    const why = r.reason === "taken" ? "כבר תפוס" : tooSoon ? `קרוב מדי, צריך לקבוע לפחות ${st.minLeadHours} שעות מראש` : "מחוץ לשעות השיעורים";
     if (near.length) {
       await setFlow(s, "booking", { ...d, units, time: null });
-      return c.list(`${d.time} ב${DAY_WORD(d.date, c.tz)} ${r.reason === "taken" ? "כבר תפוס" : "לא אפשרי"}. הכי קרוב שיש באותו יום:`, "שעות פנויות", [
-        ...near.map((t) => ({ id: `slot:${d.date}:${t}`, title: t, description: unitsLabel(units) })), { id: "act:other", title: "יום אחר" },
+      return c.list(`${d.time} ב${DAY_WORD(d.date, c.tz)} ${why}. הכי קרוב שיש באותו יום:`, "שעות פנויות", [
+        ...near.map((t) => ({ id: `slot:${d.date}:${t}${sfx}`, title: t, description: unitsLabel(units) })), { id: "act:other", title: "יום אחר" },
       ]);
     }
     await c.text(closed ? `ב${DAY_WORD(d.date, c.tz)} אין שיעורים (${closed}).` : `ב${DAY_WORD(d.date, c.tz)} כבר אין מקום.`);
@@ -478,26 +575,57 @@ async function booking(c: Ctx, s: Student, d: BookData): Promise<unknown> {
     const slots = fits(all);
     if (!slots.length) {
       const closed = hoursFor(c.b, d.date).closedReason;
-      await c.text(closed && !all.length ? `ב${DAY_WORD(d.date, c.tz)} אין שיעורים (${closed}).` : `ב${DAY_WORD(d.date, c.tz)}${partLabel} אין מקום פנוי.`);
-      return booking(c, s, { ...d, date: null, time: null, units });
+      await c.text(closed && !all.length ? `ב${DAY_WORD(d.date, c.tz)} אין שיעורים (${closed}).` : `ב${DAY_WORD(d.date, c.tz)}${all.length ? partLabel : ""} אין מקום פנוי.`);
+      return booking(c, s, { ...d, date: null, time: null, units, rangeNoted: !!all.length });
     }
     await setFlow(s, "booking", { ...d, units, time: null });
     const shown = slots.length > 9 ? spread(slots, 9) : slots;
     return c.list(`השעות הפנויות ב${DAY_WORD(d.date, c.tz)}${partLabel} (${unitsLabel(units)}). בוחרים שעה ${d.moveFrom ? "והשיעור יוזז" : "והשיעור נקבע"}:`, "שעות פנויות", [
-      ...shown.map((t) => ({ id: `slot:${d.date}:${t}`, title: t })), { id: "act:other", title: "יום אחר" },
+      ...shown.map((t) => ({ id: `slot:${d.date}:${t}${sfx}`, title: t })), { id: "act:other", title: "יום אחר" },
     ]);
   }
 
-  const days = (await openDays(c.b, units, c.now, 30, d.moveFrom)).map((x) => ({ ...x, slots: fits(x.slots) })).filter((x) => x.slots.length);
-  if (!days.length) { await setFlow(s, "idle"); return c.text(`אין כרגע מקום פנוי${partLabel} בשבועיים הקרובים 😕 כתבתי למורה, והוא יחזור אליך.`).then(() => alertInstructor(c.b, `${fullName(s)} מחפש שיעור${partLabel} ואין מקום פנוי בשבועיים הקרובים.`)); }
-  const page = d.page ?? 0;
+  // Days that have free time the student can take: not a day they already have their lesson(s) on.
+  const full = await fullDays(c.b, s, d.moveFrom);
+  const open = (await openDays(c.b, units, c.now, 30, d.moveFrom)).filter((x) => !full.has(x.date));
+  const days = open.map((x) => ({ ...x, slots: fits(x.slots) })).filter((x) => x.slots.length);
+  // Nothing in the range they asked ("לפני 7", "בערב") but other times are free: say so and offer those.
+  if (!days.length && open.length && (d.after || d.before || d.dayPart)) {
+    if (!rangeNoted) await c.text(`${partLabel.trim()} אין מקום פנוי ${withinLabel(st.maxDaysAhead)}, אבל יש בשעות אחרות.`);
+    return booking(c, s, { ...d, after: null, before: null, dayPart: null, time: null, page: 0 });
+  }
+  // A time without a day ("תקבע לי ב-5"): the days where exactly that time is free.
+  if (d.time) {
+    const withTime: typeof days = [];
+    for (const x of days) if (x.slots.includes(d.time) || (await timeFreeOn(c.b, x.date, d.time, units, c.now, d.moveFrom))) withTime.push(x);
+    if (withTime.length) {
+      await setFlow(s, "booking", { ...d, units, date: null, page: 0 });
+      return c.list(`באיזה יום ב-${d.time}? אלה הימים שהשעה הזאת פנויה בהם:`, "ימים פנויים", [
+        ...withTime.slice(0, 9).map((x) => ({ id: `day:${x.date}${sfx}`, title: DAY_WORD(x.date, c.tz), description: `פנוי ב-${d.time}` })),
+        { id: "act:other", title: "שעה אחרת" },
+      ]);
+    }
+    const inHours = days.some((x) => hoursFor(c.b, x.date).ranges.some(([a, z]) => d.time! >= a && d.time! < z));
+    if (days.length) await c.text(inHours ? `ב-${d.time} אין מקום פנוי ${withinLabel(st.maxDaysAhead)}.` : `ב-${d.time} אין שיעורים, זה מחוץ לשעות השיעורים.`);
+    d = { ...d, time: null };
+  }
+  if (!days.length) {
+    await setFlow(s, "idle");
+    await c.text(`אין כרגע מקום פנוי${partLabel} ${withinLabel(st.maxDaysAhead)} 😕 כתבתי למורה, והוא יחזור אליך.`);
+    return alertInstructor(c.b, `${fullName(s)} מחפש שיעור${partLabel} ואין מקום פנוי ${withinLabel(st.maxDaysAhead)}.`);
+  }
+  const page = Math.min(d.page ?? 0, Math.max(0, Math.ceil(days.length / 8) - 1));
   const pageDays = days.slice(page * 8, page * 8 + 8);
   await setFlow(s, "booking", { ...d, units, date: null, time: null, page });
-  return c.list(`${d.moveFrom ? "לאיזה יום להזיז?" : d.browse ? "הימים עם מקום פנוי" : "באיזה יום נוח לך?"}${partLabel}:`, "ימים פנויים", [
-    ...pageDays.map((x) => ({ id: `day:${x.date}`, title: DAY_WORD(x.date, c.tz), description: `${x.slots.length} שעות פנויות, מ-${x.slots[0]}` })),
+  const head = d.moveFrom ? `לאיזה יום להזיז${partLabel}?` : d.browse ? `הימים עם מקום פנוי${partLabel}:` : `באיזה יום נוח לך${partLabel}?`;
+  return c.list(head, "ימים פנויים", [
+    ...pageDays.map((x) => ({ id: `day:${x.date}${sfx}`, title: DAY_WORD(x.date, c.tz), description: `${x.slots.length === 1 ? "שעה פנויה אחת" : `${x.slots.length} שעות פנויות`}, מ-${x.slots[0]}` })),
     ...(days.length > (page + 1) * 8 ? [{ id: "more:days", title: "עוד ימים" }] : []),
   ]);
 }
+/** "14 ימים" reads better as "שבועיים". */
+const withinLabel = (n: number) => (n === 7 ? "בשבוע הקרוב" : n === 14 ? "בשבועיים הקרובים" : n === 1 ? "מחר" : `ב-${n} הימים הקרובים`);
+const aheadLabel = (n: number) => (n === 7 ? "שבוע" : n === 14 ? "שבועיים" : n === 21 ? "שלושה שבועות" : n === 1 ? "יום אחד" : `${n} ימים`);
 const toMin = (t: string) => +t.slice(0, 2) * 60 + +t.slice(3);
 const spread = (a: string[], n: number) => Array.from({ length: n }, (_, i) => a[Math.round((i * (a.length - 1)) / (n - 1))]).filter((x, i, arr) => arr.indexOf(x) === i);
 
@@ -505,10 +633,7 @@ const spread = (a: string[], n: number) => Array.from({ length: n }, (_, i) => a
 async function cancelFlow(c: Ctx, s: Student) {
   const list = await upcomingLessons(s.id);
   if (!list.length) { await setFlow(s, "idle"); return c.text("אין לך שיעורים קבועים קדימה. רוצה לקבוע? כתוב לי מתי נוח לך 🙂"); }
-  if (list.length === 1) {
-    await setFlow(s, "cancelling", { lessonId: list[0].id });
-    return c.buttons(`לבטל את השיעור ב${c.fmtLesson(list[0])}?`, [{ id: `cancel:${list[0].id}`, title: "כן, לבטל" }, { id: "keep", title: "לא, להשאיר" }]);
-  }
+  if (list.length === 1) return confirmCancel(c, s, list[0]);
   await setFlow(s, "cancelling", {});
   return c.list("איזה שיעור לבטל?", "השיעורים שלך", [...list.slice(0, 9).map((l) => {
     const st = DateTime.fromJSDate(l.startAt, { zone: c.tz });
