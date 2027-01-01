@@ -6,6 +6,7 @@ import { redirect } from "next/navigation";
 import { getDb, schema } from "@/db";
 import type { Student } from "@/db/schema";
 import { bookLesson, encryptId, fullName, normPhone, settingsOf, validIsraeliId } from "@/driving/core";
+import { calendarChanged, disconnectCalendar } from "@/driving/calendar";
 import { messageStudent } from "@/driving/notify";
 import { drivingSettings, type Charge, type DrivingSettings } from "@/driving/settings";
 import { requireBusiness } from "@/lib/auth";
@@ -63,6 +64,7 @@ export async function saveStudentAction(bid: string, sid: string, f: FormData) {
   if (["active", "passed", "inactive", "pending_approval", "registering", "rejected"].includes(status)) patch.status = status;
   const db = await getDb();
   await db.update(schema.students).set(patch).where(eq(schema.students.id, sid));
+  await calendarChanged(bid); // the name, phone or pickup shown in the calendar may have changed
   back(path, "ok", "הפרטים נשמרו");
 }
 
@@ -111,6 +113,7 @@ export async function addLessonAction(bid: string, f: FormData) {
     const label = kind === "lesson" ? "שיעור" : kind === "internal_test" ? "טסט פנימי" : "טסט";
     await messageStudent(business, st, `היי ${st.firstName}, נקבע לך ${label} 📅 ${d.toFormat("d/M")} בשעה ${time}.`, { name: cfg.templates.studentNotice, params: [st.firstName, `נקבע לך ${label} ב-${d.toFormat("d/M")} בשעה ${time}`] });
   }
+  await calendarChanged(bid);
   back(back2, "ok", "נקבע");
 }
 
@@ -139,6 +142,7 @@ export async function lessonStatusAction(bid: string, lessonId: string, f: FormD
   } else if (action === "delete") {
     await db.delete(schema.lessons).where(eq(schema.lessons.id, l.id));
   }
+  await calendarChanged(bid);
   back(back2, "ok", "עודכן");
 }
 
@@ -186,6 +190,13 @@ export async function deletePaymentAction(bid: string, paymentId: string, f: For
   const db = await getDb();
   if (isUuid(paymentId)) await db.delete(schema.payments).where(and(eq(schema.payments.id, paymentId), eq(schema.payments.businessId, bid)));
   back(s(f, "back") || `/b/${bid}/payments`, "ok", "התשלום נמחק");
+}
+
+// ---------- Google Calendar ----------
+export async function disconnectCalendarAction(bid: string) {
+  await requireBusiness(bid);
+  await disconnectCalendar(bid);
+  back(`/b/${bid}/settings`, "ok", "היומן נותק. השיעורים שכבר נכתבו בו נשארו שם");
 }
 
 // ---------- settings ----------

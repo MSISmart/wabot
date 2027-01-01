@@ -31,6 +31,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
     { ok: !!process.env.AUTH_SECRET, name: "AUTH_SECRET", what: "הצפנת התחברות" },
     { ok: !!process.env.CRON_SECRET || !process.env.VERCEL, name: "CRON_SECRET", what: "הרצת תזכורות (באירוח serverless)" },
     { ok: !!process.env.OPENAI_API_KEY, name: "OPENAI_API_KEY", what: `הבנת טקסט חופשי (לא חובה). מודל: ${process.env.OPENAI_MODEL || "gpt-4.1-nano"}` },
+    { ok: !!process.env.GOOGLE_CLIENT_ID && !!process.env.GOOGLE_CLIENT_SECRET, name: "GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET", what: "חיבור יומן גוגל למורי נהיגה (לא חובה)" },
   ];
 
   return (

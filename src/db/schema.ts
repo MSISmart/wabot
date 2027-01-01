@@ -225,6 +225,23 @@ export const blocks = pgTable("blocks", {
   createdAt: created(),
 }, (t) => [index("blocks_biz_start").on(t.businessId, t.startAt)]);
 
+/**
+ * The instructor's Google Calendar. One per business. Lessons are pushed there (one way); this system stays the source of truth.
+ * syncedSig: fingerprint of the lessons last written, so an unchanged schedule costs no call to Google.
+ */
+export const calendarLinks = pgTable("calendar_links", {
+  businessId: uuid("business_id").primaryKey().references(() => businesses.id, { onDelete: "cascade" }),
+  refreshTokenEnc: text("refresh_token_enc").notNull(),
+  calendarId: text("calendar_id").notNull(),
+  status: text("status").$type<"ok" | "broken">().notNull().default("ok"), // broken = Google no longer accepts the permission
+  syncedSig: text("synced_sig"),
+  lastSyncAt: ts("last_sync_at"),
+  lastError: text("last_error"),
+  alertedAt: ts("alerted_at"),
+  connectedAt: ts("connected_at").notNull().defaultNow(),
+});
+export type CalendarLink = typeof calendarLinks.$inferSelect;
+
 export type DocStatus = "missing" | "pending" | "approved" | "rejected";
 export type StudentStatus = "registering" | "pending_approval" | "active" | "rejected" | "passed" | "inactive";
 export type Student = typeof students.$inferSelect;

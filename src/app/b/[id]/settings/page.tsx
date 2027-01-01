@@ -9,6 +9,7 @@ import { CopyField, Submit } from "@/components/ui";
 import { kapsoConfigured } from "@/engine/kapso";
 import { aiConfigured } from "@/engine/ai";
 import { currentModel } from "@/lib/llm";
+import { CalendarSettings } from "@/components/calendar-settings";
 import { DrivingSettings } from "@/components/driving-settings";
 import { requireBusiness } from "@/lib/auth";
 import { appUrl } from "@/lib/defaults";
@@ -116,6 +117,8 @@ export default async function Settings({ params, searchParams }: { params: Promi
       </section>
 
 )}
+      {b.kind === "driving" && <CalendarSettings business={b} />}
+
       <section className="panel p-5" id="whatsapp">
         <h2 className="mb-1">חיבור וואטסאפ</h2>
         {b.phoneNumberId

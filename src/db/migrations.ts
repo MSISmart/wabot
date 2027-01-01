@@ -15,5 +15,9 @@ export const migrations: { name: string; sql: string }[] = [
   {
     "name": "0003_fast_moondragon.sql",
     "sql": "CREATE TABLE \"sim_media\" (\n\t\"id\" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,\n\t\"business_id\" uuid NOT NULL,\n\t\"mime\" text NOT NULL,\n\t\"data\" text NOT NULL,\n\t\"created_at\" timestamp with time zone DEFAULT now() NOT NULL\n);\n\nALTER TABLE \"sim_media\" ADD CONSTRAINT \"sim_media_business_id_businesses_id_fk\" FOREIGN KEY (\"business_id\") REFERENCES \"public\".\"businesses\"(\"id\") ON DELETE cascade ON UPDATE no action;"
+  },
+  {
+    "name": "0004_rich_raider.sql",
+    "sql": "CREATE TABLE \"calendar_links\" (\n\t\"business_id\" uuid PRIMARY KEY NOT NULL,\n\t\"refresh_token_enc\" text NOT NULL,\n\t\"calendar_id\" text NOT NULL,\n\t\"status\" text DEFAULT 'ok' NOT NULL,\n\t\"synced_sig\" text,\n\t\"last_sync_at\" timestamp with time zone,\n\t\"last_error\" text,\n\t\"alerted_at\" timestamp with time zone,\n\t\"connected_at\" timestamp with time zone DEFAULT now() NOT NULL\n);\n\nALTER TABLE \"calendar_links\" ADD CONSTRAINT \"calendar_links_business_id_businesses_id_fk\" FOREIGN KEY (\"business_id\") REFERENCES \"public\".\"businesses\"(\"id\") ON DELETE cascade ON UPDATE no action;"
   }
 ];

@@ -8,6 +8,7 @@ import { logEvent } from "@/lib/log";
 import { parseTime } from "@/lib/time";
 import { aiInstructorCommand, isHHMM, isISODate, type InstructorCmd } from "./ai";
 import type { Ctx } from "./bot";
+import { calendarCommand } from "./calendar";
 import { balanceOf, bookLesson, decryptId, fullName, lessonsBetween, lessonsTowardTest, normPhone, settingsOf, studentsOf } from "./core";
 import { messageStudent } from "./notify";
 import { DAY_WORD, matchByName, norm, parseAmount, parseDate, parseMethod, parseRange, parseUnits } from "./parse";
@@ -24,6 +25,7 @@ const HELP = `הפקודות שלי (אפשר לכתוב חופשי, אני מב
 💰 קיבלתי 360 מדני ביט · מי חייב · הכנסות
 📋 תלמיד דני · דני עבר טסט
 💬 שלח לדני: <הודעה> · שלח לכולם: <הודעה>
+📆 חבר יומן גוגל · נתק יומן
 ⚙️ מחיר 190 · עצור בוט · הפעל בוט`;
 
 /** Waiting for the instructor: a student pick (several name matches), a broadcast, or a yes/no on something the AI understood. */
@@ -151,6 +153,9 @@ export async function handleInstructor(c: Ctx, inbs: Inbound[]) {
     if (no) return c.text("בסדר, לא עשיתי כלום. אפשר לכתוב שוב במילים אחרות 🙂");
     return run(c, pending.cmd, people.filter((p) => p.id === pending.studentId), people);
   }
+
+  const cal = await calendarCommand(c.b, text);
+  if (cal) return c.text(cal);
 
   let cmd = staticCommand(text, c.now);
   let fromAI = false;

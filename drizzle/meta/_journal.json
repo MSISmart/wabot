@@ -29,6 +29,13 @@
       "when": 1796329046312,
       "tag": "0003_fast_moondragon",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798807419867,
+      "tag": "0004_rich_raider",
+      "breakpoints": true
     }
   ]
 }
