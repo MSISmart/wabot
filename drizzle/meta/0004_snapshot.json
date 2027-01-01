@@ -1,5 +1,5 @@
 {
-  "id": "5ada34ca-8ca5-42ff-9697-cb5b0bb412df",
+  "id": "eea242a0-04a5-4763-ae1f-531fbcd034d8",
   "prevId": "bd3f40d1-3781-4ab9-964f-56ddd4dbad31",
   "version": "7",
   "dialect": "postgresql",
@@ -460,24 +460,18 @@
           "primaryKey": true,
           "notNull": true
         },
-        "refresh_token_enc": {
-          "name": "refresh_token_enc",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
         "calendar_id": {
           "name": "calendar_id",
           "type": "text",
           "primaryKey": false,
           "notNull": true
         },
-        "status": {
-          "name": "status",
+        "shared_with": {
+          "name": "shared_with",
           "type": "text",
           "primaryKey": false,
           "notNull": true,
-          "default": "'ok'"
+          "default": "''"
         },
         "synced_sig": {
           "name": "synced_sig",
@@ -497,14 +491,8 @@
           "primaryKey": false,
           "notNull": false
         },
-        "alerted_at": {
-          "name": "alerted_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "connected_at": {
-          "name": "connected_at",
+        "created_at": {
+          "name": "created_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,

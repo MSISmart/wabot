@@ -1,17 +1,24 @@
-/** The little of Google we need: sign-in for one calendar permission, and the Calendar REST API. No SDK. */
+import { importPKCS8, SignJWT } from "jose";
 
-/** Lets us create our own calendar and manage only that one. The instructor's other calendars stay invisible to us. */
-export const CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.app.created";
+/**
+ * The little of Google we need, without an SDK: the Calendar API as our own "service account" (a Google identity for programs).
+ * It owns the calendars it creates and sees nothing else. No consent screen, no permission that expires.
+ */
+const SCOPE = "https://www.googleapis.com/auth/calendar";
 const API = "https://www.googleapis.com/calendar/v3";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 
-export const googleConfigured = () => !!process.env.GOOGLE_CLIENT_ID?.trim() && !!process.env.GOOGLE_CLIENT_SECRET?.trim();
-const client = () => ({ client_id: process.env.GOOGLE_CLIENT_ID!.trim(), client_secret: process.env.GOOGLE_CLIENT_SECRET!.trim() });
+/** GOOGLE_SERVICE_ACCOUNT holds the whole JSON key file, as Google gives it. */
+function account(): { client_email: string; private_key: string } | null {
+  try {
+    const j = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT ?? "");
+    return typeof j.client_email === "string" && typeof j.private_key === "string" ? j : null;
+  } catch { return null; }
+}
+export const googleConfigured = () => !!account();
 
 export class GoogleError extends Error {
   constructor(public status: number, public reason: string, detail: string) { super(`Google ${status} ${reason}: ${detail.slice(0, 200)}`); }
-  /** The permission was removed or expired: only the instructor can fix it, by connecting again. */
-  get revoked() { return this.reason === "invalid_grant"; }
 }
 
 async function request<T>(url: string, init: RequestInit): Promise<T> {
@@ -26,20 +33,21 @@ async function request<T>(url: string, init: RequestInit): Promise<T> {
   }
   return j as T;
 }
-const form = (o: Record<string, string>): RequestInit => ({ method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(o).toString() });
 
-export function authUrl(redirectUri: string, state: string) {
-  return `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({
-    client_id: client().client_id, redirect_uri: redirectUri, response_type: "code", scope: CALENDAR_SCOPE,
-    access_type: "offline", prompt: "consent select_account", state, hl: "he",
-  })}`;
+let cached: { email: string; access: string; until: number } | null = null;
+export async function googleAccess() {
+  const a = account();
+  if (!a) throw new Error("GOOGLE_SERVICE_ACCOUNT לא מוגדר או לא תקין");
+  if (cached && cached.email === a.client_email && cached.until > Date.now()) return cached.access;
+  const assertion = await new SignJWT({ scope: SCOPE }).setProtectedHeader({ alg: "RS256", typ: "JWT" })
+    .setIssuer(a.client_email).setAudience(TOKEN_URL).setIssuedAt().setExpirationTime("1h").sign(await importPKCS8(a.private_key, "RS256"));
+  const t = await request<{ access_token: string; expires_in: number }>(TOKEN_URL, {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }).toString(),
+  });
+  cached = { email: a.client_email, access: t.access_token, until: Date.now() + (t.expires_in - 120) * 1000 };
+  return t.access_token;
 }
-type Tokens = { access_token: string; expires_in: number; refresh_token?: string; scope?: string };
-export const exchangeCode = (code: string, redirectUri: string) =>
-  request<Tokens>(TOKEN_URL, form({ ...client(), code, redirect_uri: redirectUri, grant_type: "authorization_code" }));
-export const refreshAccess = (refreshToken: string) =>
-  request<Tokens>(TOKEN_URL, form({ ...client(), refresh_token: refreshToken, grant_type: "refresh_token" }));
-export const revoke = (token: string) => request("https://oauth2.googleapis.com/revoke", form({ token }));
 
 const call = <T>(access: string, method: string, path: string, body?: unknown) =>
   request<T>(`${API}${path}`, { method, headers: { Authorization: `Bearer ${access}`, ...(body ? { "Content-Type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -53,7 +61,20 @@ const cal = (id: string) => `/calendars/${encodeURIComponent(id)}`;
 
 export const createCalendar = (access: string, summary: string, timeZone: string) =>
   call<{ id: string }>(access, "POST", "/calendars", { summary, timeZone }).then((r) => r.id);
-export const getCalendar = (access: string, id: string) => call<{ id: string }>(access, "GET", cal(id));
+export async function deleteCalendar(access: string, id: string) {
+  try { await call(access, "DELETE", cal(id)); }
+  catch (x) { if (!(x instanceof GoogleError && (x.status === 404 || x.status === 410))) throw x; }
+}
+
+type AclRule = { id: string; role: string; scope: { type: string; value?: string } };
+/** Takes away everybody's access but our own. */
+export async function unshareAll(access: string, calendarId: string) {
+  const { items = [] } = await call<{ items?: AclRule[] }>(access, "GET", `${cal(calendarId)}/acl?maxResults=250`);
+  for (const r of items) if (r.role !== "owner") await call(access, "DELETE", `${cal(calendarId)}/acl/${encodeURIComponent(r.id)}`);
+}
+/** Read access for one person. Google mails them a link that adds the calendar. */
+export const shareWith = (access: string, calendarId: string, email: string) =>
+  call(access, "POST", `${cal(calendarId)}/acl?sendNotifications=true`, { role: "reader", scope: { type: "user", value: email } });
 
 /** Our own events (marked wabot=1) that end after `from`. Events the instructor added by hand are never returned. */
 export async function listEvents(access: string, calendarId: string, from: Date) {

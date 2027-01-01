@@ -8,7 +8,7 @@ import { logEvent } from "@/lib/log";
 import { parseTime } from "@/lib/time";
 import { aiInstructorCommand, isHHMM, isISODate, type InstructorCmd } from "./ai";
 import type { Ctx } from "./bot";
-import { calendarCommand } from "./calendar";
+import { calendarChat } from "./calendar";
 import { balanceOf, bookLesson, decryptId, fullName, lessonsBetween, lessonsTowardTest, normPhone, settingsOf, studentsOf } from "./core";
 import { messageStudent } from "./notify";
 import { DAY_WORD, matchByName, norm, parseAmount, parseDate, parseMethod, parseRange, parseUnits } from "./parse";
@@ -134,6 +134,7 @@ export async function handleInstructor(c: Ctx, inbs: Inbound[]) {
 
   if (reply?.startsWith("charge:")) return chargeDecision(c, reply);
   if (reply === "bc:yes" || reply === "bc:no") return broadcastConfirm(c, reply === "bc:yes");
+  if (await calendarChat(c, text, reply)) return;
   const [conv] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, c.conv.id)).limit(1);
   const pending = conv.state as unknown as Pending | null;
   const fresh = !!pending && Date.now() - pending.at < 30 * 60_000;
@@ -153,9 +154,6 @@ export async function handleInstructor(c: Ctx, inbs: Inbound[]) {
     if (no) return c.text("בסדר, לא עשיתי כלום. אפשר לכתוב שוב במילים אחרות 🙂");
     return run(c, pending.cmd, people.filter((p) => p.id === pending.studentId), people);
   }
-
-  const cal = await calendarCommand(c.b, text);
-  if (cal) return c.text(cal);
 
   let cmd = staticCommand(text, c.now);
   let fromAI = false;

@@ -3,8 +3,9 @@ import { DateTime } from "luxon";
 import { and, asc, eq } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import type { Business, Student } from "@/db/schema";
-import { bookLesson, encryptId } from "@/driving/core";
-import { calendarCommand, calendarLink, connectCalendar, disconnectCalendar, syncCalendar } from "@/driving/calendar";
+import { generateKeyPairSync, createVerify } from "node:crypto";
+import { bookLesson } from "@/driving/core";
+import { calendarLink, disconnectCalendar, parseEmail, shareCalendar, syncCalendar } from "@/driving/calendar";
 import { runDrivingJobs } from "@/driving/jobs";
 import { contactFor } from "@/driving/notify";
 import { processInbound } from "@/engine/engine";
@@ -20,7 +21,10 @@ const D = (n: number) => MON.plus({ days: n }).toISODate()!;
 
 // ---------- a small Google Calendar that behaves like the real one where it matters ----------
 type Ev = { id: string; status: string; summary: string; location: string; description: string; start: { dateTime: string }; end: { dateTime: string }; extendedProperties?: { private: Record<string, string> } };
-const g = { cals: new Map<string, Map<string, Ev>>(), calls: [] as string[], revoked: false, down: false, n: 0, onPut: null as null | (() => Promise<void>) };
+const keys = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+const ACCOUNT = JSON.stringify({ type: "service_account", client_email: "bot@wabot.iam.gserviceaccount.com", private_key: keys.privateKey });
+type Acl = { id: string; role: string; scope: { type: string; value: string } };
+const g = { cals: new Map<string, Map<string, Ev>>(), acl: new Map<string, Acl[]>(), mails: [] as string[], calls: [] as string[], fail: null as null | RegExp, down: false, n: 0, onPut: null as null | (() => Promise<void>) };
 const res = (status: number, body: unknown = {}) => new Response(status === 204 ? null : JSON.stringify(body), { status });
 const gone = (status: number, reason: string) => res(status, { error: { code: status, message: reason, errors: [{ reason }] } });
 async function fakeGoogle(input: string | URL | Request, init: RequestInit = {}) {
@@ -28,14 +32,28 @@ async function fakeGoogle(input: string | URL | Request, init: RequestInit = {})
   g.calls.push(`${method} ${url.pathname}`);
   if (g.down) return gone(503, "backendError");
   if (url.host === "oauth2.googleapis.com") {
-    if (url.pathname === "/revoke") return res(200);
-    return g.revoked ? res(400, { error: "invalid_grant", error_description: "Token has been expired or revoked." }) : res(200, { access_token: "at", expires_in: 3600 });
+    // the real check: our key signed a request in the name of the service account
+    const [h, p, sig] = new URLSearchParams(String(init.body)).get("assertion")!.split(".");
+    const claims = JSON.parse(Buffer.from(p, "base64url").toString());
+    const ok = createVerify("RSA-SHA256").update(`${h}.${p}`).verify(keys.publicKey, sig, "base64url") && claims.iss === "bot@wabot.iam.gserviceaccount.com" && claims.exp - claims.iat <= 3600;
+    return ok ? res(200, { access_token: "at", expires_in: 3600 }) : res(400, { error: "invalid_grant" });
   }
+  if (g.fail?.test(`${method} ${url.pathname}`)) return gone(500, "backendError");
   const parts = url.pathname.replace("/calendar/v3", "").split("/").filter(Boolean).map(decodeURIComponent);
-  if (parts.length === 1 && method === "POST") { const id = `cal${++g.n}@group.calendar.google.com`; g.cals.set(id, new Map()); return res(200, { id }); }
+  if (parts.length === 1 && method === "POST") { const id = `cal${++g.n}@group.calendar.google.com`; g.cals.set(id, new Map()); g.acl.set(id, [{ id: "user:bot", role: "owner", scope: { type: "user", value: "bot" } }]); return res(200, { id }); }
   const cal = g.cals.get(parts[1]);
   if (!cal) return gone(404, "notFound");
-  if (parts.length === 2) return res(200, { id: parts[1] });
+  if (parts.length === 2) { if (method !== "DELETE") return gone(400, "invalid"); g.cals.delete(parts[1]); g.acl.delete(parts[1]); return res(204); }
+  if (parts[2] === "acl") {
+    const rules = g.acl.get(parts[1])!;
+    if (method === "GET") return res(200, { items: rules });
+    if (method === "DELETE") { g.acl.set(parts[1], rules.filter((r) => r.id !== parts[3])); return res(204); }
+    const r = JSON.parse(String(init.body)) as Acl;
+    if (/not-google/.test(r.scope.value)) return gone(400, "invalidSharingRequest");
+    rules.push({ ...r, id: `user:${r.scope.value}` });
+    if (url.searchParams.get("sendNotifications") === "true") g.mails.push(r.scope.value);
+    return res(200, r);
+  }
   const body = init.body ? (JSON.parse(String(init.body)) as Ev) : null;
   if (parts.length === 3 && method === "GET") {
     const min = Date.parse(url.searchParams.get("timeMin")!);
@@ -72,12 +90,12 @@ const errors = async () => (await db()).select().from(schema.events).where(and(e
 const book = (date: string, time: string, units = 100, extra = {}) => bookLesson(b, { student: s, dateISO: date, time, units, source: "instructor", ignoreHours: true, ...extra });
 
 beforeAll(() => {
-  process.env.GOOGLE_CLIENT_ID = "id"; process.env.GOOGLE_CLIENT_SECRET = "secret";
+  process.env.GOOGLE_SERVICE_ACCOUNT = ACCOUNT;
   vi.stubGlobal("fetch", fakeGoogle);
 });
-afterAll(() => { vi.unstubAllGlobals(); delete process.env.GOOGLE_CLIENT_ID; delete process.env.GOOGLE_CLIENT_SECRET; });
+afterAll(() => { vi.unstubAllGlobals(); delete process.env.GOOGLE_SERVICE_ACCOUNT; });
 beforeEach(async () => {
-  Object.assign(g, { cals: new Map(), calls: [], revoked: false, down: false, onPut: null });
+  Object.assign(g, { cals: new Map(), acl: new Map(), mails: [], calls: [], fail: null, down: false, onPut: null });
   b = await createBusiness({ name: `מורה ${++n}`, kind: "driving", address: "", ownerPhone: INSTRUCTOR });
   wa = `97252${String(2000000 + n)}`;
   const { contact } = await contactFor(b, wa);
@@ -85,7 +103,16 @@ beforeEach(async () => {
   await (await db()).update(schema.conversations).set({ lastInboundAt: new Date() }).where(eq(schema.conversations.businessId, b.id));
   [s] = await (await db()).insert(schema.students).values({ businessId: b.id, contactId: contact.id, phone: wa, firstName: "דני", lastName: "כהן", street: "הרצל", houseNumber: "5", city: "חולון", gear: "auto", status: "active", welcomedAt: new Date() }).returning();
 });
-const connect = () => connectCalendar(b, { access_token: "at", refresh_token: `rt${n}` });
+const DANI = "dani@gmail.com";
+const connect = async (to = DANI) => { const r = await shareCalendar(b, to); if (!r.ok) throw new Error(r.error); };
+/** Who can open the calendar right now, besides us. */
+const readers = async () => { const l = await calendarLink(b.id); return l ? g.acl.get(l.calendarId)!.filter((r) => r.role !== "owner").map((r) => `${r.scope.value}:${r.role}`) : []; };
+const lastMsg = async () => {
+  const { conversation } = await contactFor(b, INSTRUCTOR);
+  const rows = await (await db()).select().from(schema.messages).where(and(eq(schema.messages.conversationId, conversation.id), eq(schema.messages.direction, "out"))).orderBy(asc(schema.messages.createdAt));
+  const m = rows.at(-1)!;
+  return { text: m.body, ids: ((m.payload as { buttons?: { id: string }[] }).buttons ?? []).map((x) => x.id) };
+};
 
 describe("lessons in the instructor's Google Calendar", () => {
   it("a whole WhatsApp conversation: book, move, cancel", async () => {
@@ -115,7 +142,7 @@ describe("lessons in the instructor's Google Calendar", () => {
   it("connecting writes the lessons that were booked before; other instructors are untouched", async () => {
     await book(D(0), "10:00"); await book(D(1), "11:00", 150); await book(D(2), "12:00"); await book(D(3), "13:00"); await book(D(4), "08:00");
     await connect();
-    expect(await syncCalendar(b.id)).toBe("synced");
+    expect(await syncCalendar(b.id)).toBe("same"); // sharing already wrote them
     expect(await titles()).toEqual(["Mon 10:00 דני כהן", "Tue 11:00 דני כהן (שיעור וחצי)", "Wed 12:00 דני כהן", "Thu 13:00 דני כהן", "Fri 08:00 דני כהן"]);
     expect(g.cals.size).toBe(1);
   });
@@ -145,7 +172,7 @@ describe("lessons in the instructor's Google Calendar", () => {
   });
 
   it("a lesson booked while the calendar is being written is not lost", async () => {
-    await book(D(0), "10:00"); await connect();
+    await connect(); await book(D(0), "10:00");
     let once = true;
     g.onPut = async () => { if (once) { once = false; await book(D(1), "10:00"); } }; // no second sync: this one must notice
     await syncCalendar(b.id);
@@ -164,66 +191,161 @@ describe("lessons in the instructor's Google Calendar", () => {
     expect((await calendarLink(b.id))!.lastError).toBeNull();
   });
 
-  it("the permission was removed: told once, in the daytime, and a new connection works", async () => {
-    await connect(); g.revoked = true;
-    // a fresh server has no access token in memory
-    await (await db()).update(schema.calendarLinks).set({ refreshTokenEnc: encryptId(`rt${n}`) }).where(eq(schema.calendarLinks.businessId, b.id));
-    await book(D(0), "10:00");
-    expect(await syncCalendar(b.id)).toBe("failed");
-    expect((await calendarLink(b.id))!.status).toBe("broken");
-    const day = MON.minus({ weeks: 1 }), night = day.set({ hour: 23 }).toJSDate(), noon = day.set({ hour: 12 }).toJSDate();
-    await runDrivingJobs(night);
-    const told = async () => (await texts(INSTRUCTOR)).filter((t) => t.includes("יומן גוגל נותק")).length;
-    expect(await told()).toBe(0);
-    await runDrivingJobs(noon); await runDrivingJobs(noon);
-    expect(await told()).toBe(1);
-    g.revoked = false;
-    await connect(); await syncCalendar(b.id);
-    expect(await titles()).toEqual(["Mon 10:00 דני כהן"]);
-    expect(g.cals.size).toBe(1); // the same calendar, not a second one
-  });
-
   it("the calendar was deleted in Google: a new one is made and filled", async () => {
     await book(D(0), "10:00"); await connect(); await syncCalendar(b.id);
     g.cals.clear();
     await book(D(1), "10:00");
     expect(await syncCalendar(b.id)).toBe("synced");
     expect(await titles()).toEqual(["Mon 10:00 דני כהן", "Tue 10:00 דני כהן"]);
+    expect(await readers()).toEqual(["dani@gmail.com:reader"]);
+    expect(g.cals.size).toBe(1);
   });
 
-  it("no-show and tests are named; the token is stored encrypted", async () => {
+  it("no-show and tests are named", async () => {
     await connect();
     const r = await book(D(0), "10:00"); await book(D(1), "10:00", 200, { kind: "external_test", fixedPrice: 229 });
     if (r.ok) await (await db()).update(schema.lessons).set({ status: "no_show" }).where(eq(schema.lessons.id, r.lesson.id));
     await syncCalendar(b.id);
     expect(await titles()).toEqual(["Mon 10:00 לא הגיע: דני כהן", "Tue 10:00 טסט: דני כהן"]);
-    expect((await calendarLink(b.id))!.refreshTokenEnc).not.toContain(`rt${n}`);
   });
 });
 
-describe("the instructor's commands", () => {
-  it("connect, status, disconnect", async () => {
-    await say(INSTRUCTOR, "חבר יומן גוגל");
-    expect((await texts(INSTRUCTOR)).at(-1)).toMatch(/\/api\/google\/connect\/\S+/);
+describe("who may see the calendar", () => {
+  it("read only, one person; a new address replaces the old one", async () => {
+    await book(D(0), "10:00"); await connect();
+    expect(await readers()).toEqual(["dani@gmail.com:reader"]);
+    await connect("new@gmail.com");
+    expect(await readers()).toEqual(["new@gmail.com:reader"]);
+    expect(g.mails).toEqual(["dani@gmail.com", "new@gmail.com"]);
+    expect(await titles()).toEqual(["Mon 10:00 דני כהן"]);
+    expect(g.cals.size).toBe(1);
+  });
+  it("Google fails half way: what we say about who has access is still true", async () => {
     await connect();
-    await say(INSTRUCTOR, "היומן מחובר?");
-    expect((await texts(INSTRUCTOR)).at(-1)).toContain("מחובר ומעודכן ✅");
-    await say(INSTRUCTOR, "תחבר את היומן מחדש");
-    expect((await texts(INSTRUCTOR)).at(-1)).toContain("/api/google/connect/");
-    await say(INSTRUCTOR, "נתק יומן");
-    expect((await texts(INSTRUCTOR)).at(-1)).toContain("ניתקתי");
-    expect(await calendarLink(b.id)).toBeUndefined();
-    expect(await disconnectCalendar(b.id)).toBe(false);
-  });
-  it("a student never gets the link, and other sentences are not taken", async () => {
-    await say(wa, "חבר יומן גוגל");
-    expect((await texts(wa)).join()).not.toContain("/api/google/");
-    for (const t of ["מחר", "מה יש לי ביומן מחר", "תחסום מחר 12-14", "מי חייב"]) expect(await calendarCommand(b, t)).toBeNull();
-  });
-  it("without Google keys it says so and nothing else changes", async () => {
-    const id = process.env.GOOGLE_CLIENT_ID; delete process.env.GOOGLE_CLIENT_ID;
-    expect(await calendarCommand(b, "חבר יומן גוגל")).toContain("עוד לא הופעל");
+    g.fail = /^DELETE .*\/acl\//; // the old address can't be removed
+    expect((await shareCalendar(b, "new@gmail.com")).ok).toBe(false);
+    expect((await calendarLink(b.id))!.sharedWith).toBe(DANI);
+    expect(await readers()).toEqual(["dani@gmail.com:reader"]);
+    g.fail = null;
+    expect((await shareCalendar(b, "x@not-google.com")).ok).toBe(false); // removed the old, refused the new
+    expect((await calendarLink(b.id))!.sharedWith).toBe("");
+    expect(await readers()).toEqual([]);
     expect(await syncCalendar(b.id)).toBe("off");
-    process.env.GOOGLE_CLIENT_ID = id;
+    await connect();
+    expect(await readers()).toEqual(["dani@gmail.com:reader"]);
+  });
+  it("a calendar that can't be shared again is not left behind", async () => {
+    await book(D(0), "10:00"); await connect();
+    g.cals.clear(); g.acl.clear(); g.fail = /^POST .*\/acl$/;
+    await book(D(1), "10:00");
+    expect(await syncCalendar(b.id)).toBe("failed");
+    expect(g.cals.size).toBe(0);
+    g.fail = null;
+    expect(await syncCalendar(b.id)).toBe("synced");
+    expect(await readers()).toEqual(["dani@gmail.com:reader"]);
+    expect(await titles()).toHaveLength(2);
+  });
+  it("disconnecting deletes the calendar; if Google fails it stays listed as shared", async () => {
+    await connect(); g.down = true;
+    expect((await disconnectCalendar(b.id)).ok).toBe(false);
+    expect((await calendarLink(b.id))!.sharedWith).toBe(DANI);
+    g.down = false;
+    expect((await disconnectCalendar(b.id)).ok).toBe(true);
+    expect(g.cals.size).toBe(0);
+    expect(await calendarLink(b.id)).toBeUndefined();
+    expect(await syncCalendar(b.id)).toBe("off");
+  });
+  it("two instructors never see each other's lessons", async () => {
+    await book(D(0), "10:00"); await connect();
+    const first = b;
+    const other = await createBusiness({ name: "אחר", kind: "driving", address: "", ownerPhone: "" });
+    await shareCalendar(other, "other@gmail.com");
+    const o = (await calendarLink(other.id))!;
+    expect(g.cals.get(o.calendarId)!.size).toBe(0);
+    expect(o.calendarId).not.toBe((await calendarLink(first.id))!.calendarId);
+    expect(await readers()).toEqual(["dani@gmail.com:reader"]);
+  });
+});
+
+describe("the instructor's chat", () => {
+  const yesId = async () => (await lastMsg()).ids[0];
+  it("asks for the address, repeats it, and shares only after a yes", async () => {
+    await book(D(0), "10:00");
+    await say(INSTRUCTOR, "חבר יומן גוגל");
+    expect((await lastMsg()).text).toContain("לאיזו כתובת");
+    await say(INSTRUCTOR, "dani@gmail");
+    expect((await lastMsg()).text).toContain("לא נראית שלמה");
+    await say(INSTRUCTOR, "Dani.Cohen+car@Gmail.com תודה");
+    expect((await lastMsg()).text).toContain("\ndani.cohen+car@gmail.com\n");
+    expect(g.mails).toEqual([]);
+    await tap(INSTRUCTOR, await yesId());
+    expect((await lastMsg()).text).toContain("שיתפתי ✅");
+    expect(await readers()).toEqual(["dani.cohen+car@gmail.com:reader"]);
+    expect(await titles()).toEqual(["Mon 10:00 דני כהן"]);
+    await say(INSTRUCTOR, "היומן מחובר?");
+    expect((await lastMsg()).text).toContain("dani.cohen+car@gmail.com ומעודכן ✅");
+  });
+  it("a correction, a no, and a tap on an old button never share with the wrong person", async () => {
+    await say(INSTRUCTOR, "חבר יומן גוגל wrong@gmail.com");
+    const old = await yesId();
+    await say(INSTRUCTOR, "לא נכון, right@gmail.com");
+    const right = await yesId();
+    await tap(INSTRUCTOR, old);
+    expect((await lastMsg()).text).toContain("לא פעילה");
+    expect(g.mails).toEqual([]);
+    await say(INSTRUCTOR, "חבר יומן גוגל right@gmail.com");
+    await say(INSTRUCTOR, "לא");
+    expect((await lastMsg()).text).toContain("לא שיתפתי");
+    await tap(INSTRUCTOR, right);
+    expect(g.mails).toEqual([]);
+    await say(INSTRUCTOR, "חבר יומן גוגל right@gmail.com");
+    await say(INSTRUCTOR, "כן");
+    expect(g.mails).toEqual(["right@gmail.com"]);
+  });
+  it("another command in the middle is done as usual, and nothing is shared", async () => {
+    await say(INSTRUCTOR, "חבר יומן גוגל dani@gmail.com");
+    await say(INSTRUCTOR, "מי חייב");
+    expect((await lastMsg()).text).toContain("חייב");
+    await say(INSTRUCTOR, "חבר יומן גוגל");
+    await tap(INSTRUCTOR, `pick:${s.id}`); // an old button of another question
+    expect((await lastMsg()).text).toContain("לא פעילה");
+    expect(g.mails).toEqual([]);
+  });
+  it("changing the address and disconnecting ask first", async () => {
+    await connect();
+    await say(INSTRUCTOR, "חבר יומן אחר");
+    await say(INSTRUCTOR, "new@gmail.com");
+    await say(INSTRUCTOR, "כן");
+    expect(await readers()).toEqual(["new@gmail.com:reader"]);
+    await say(INSTRUCTOR, "נתק יומן");
+    expect(g.cals.size).toBe(1);
+    await say(INSTRUCTOR, "לא");
+    expect(g.cals.size).toBe(1);
+    await say(INSTRUCTOR, "נתק יומן"); await tap(INSTRUCTOR, await yesId());
+    expect((await lastMsg()).text).toContain("ניתקתי ✅");
+    expect(g.cals.size).toBe(0);
+  });
+  it("an address Google refuses is told, in plain words", async () => {
+    await say(INSTRUCTOR, "חבר יומן גוגל x@not-google.com"); await say(INSTRUCTOR, "כן");
+    expect((await lastMsg()).text).toContain("גוגל לא קיבל");
+  });
+  it("a student can't connect a calendar, and other sentences are not taken", async () => {
+    await say(wa, "חבר יומן גוגל evil@gmail.com"); await say(wa, "כן");
+    await say(INSTRUCTOR, "מחר");
+    expect((await lastMsg()).text).toContain("אין שיעורים");
+    expect(g.calls).toEqual([]);
+  });
+  it("without Google's key, or with a broken one, it says so and nothing else changes", async () => {
+    for (const v of ["", "{not json", '{"client_email":"x"}']) {
+      process.env.GOOGLE_SERVICE_ACCOUNT = v;
+      await say(INSTRUCTOR, "חבר יומן גוגל");
+      expect((await lastMsg()).text).toContain("עוד לא הופעל");
+      expect(await syncCalendar(b.id)).toBe("off");
+    }
+    process.env.GOOGLE_SERVICE_ACCOUNT = ACCOUNT;
+  });
+  it("finds the address in a sentence", () => {
+    expect(parseEmail("המייל שלי הוא a.b-c@mail.co.il.")).toBe("a.b-c@mail.co.il");
+    expect(parseEmail("אין לי")).toBeNull();
   });
 });

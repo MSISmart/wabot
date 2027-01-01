@@ -3,23 +3,24 @@ import { DateTime } from "luxon";
 import { and, asc, eq, gte, inArray } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import type { Business, CalendarLink, Lesson, Student } from "@/db/schema";
-import { signToken } from "@/lib/auth";
-import { appUrl } from "@/lib/defaults";
-import { createCalendar, deleteEvent, getCalendar, googleConfigured, GoogleError, listEvents, putEvent, refreshAccess, revoke, type GEvent } from "@/lib/google";
+import { createCalendar, deleteCalendar, deleteEvent, googleAccess, googleConfigured, GoogleError, listEvents, putEvent, shareWith, unshareAll, type GEvent } from "@/lib/google";
 import { logEvent } from "@/lib/log";
-import { decryptId, encryptId, fullName } from "./core";
-import { alertInstructor, quietNow } from "./notify";
+import type { Ctx } from "./bot";
+import { fullName } from "./core";
 import { norm } from "./parse";
 
 /**
- * Lessons → the instructor's Google Calendar, one way.
+ * Lessons → a Google calendar of our own, shared read only with the instructor. One way.
  * Instead of remembering what was sent, every sync compares the lessons from today on with what is in the calendar and
  * fixes the difference. A missed update therefore repairs itself on the next one (any message, any dashboard change, or the cron).
  */
 const CALENDAR_NAME = "שיעורי נהיגה";
-export const redirectUri = () => `${appUrl()}/api/google/callback`;
-/** A link only for this instructor: whoever opens it connects their own Google account to this business. */
-export const connectUrl = async (bid: string) => `${appUrl()}/api/google/connect/${await signToken({ calendarBusiness: bid }, "24h")}`;
+/** Opens Google Calendar with an offer to add this calendar. Works only for the address it is shared with. */
+const addUrl = (calendarId: string) => `https://calendar.google.com/calendar/u/0?cid=${Buffer.from(calendarId).toString("base64url")}`;
+/** The first email address in a text, lower case. */
+export const parseEmail = (t: string) => t.match(/[a-z0-9][a-z0-9._%+-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/i)?.[0].toLowerCase() ?? null;
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+type Done = { ok: true } | { ok: false; error: string };
 
 export async function calendarLink(bid: string): Promise<CalendarLink | undefined> {
   const db = await getDb();
@@ -56,15 +57,6 @@ async function desired(b: Business, from: Date) {
 }
 
 // ---------- sync ----------
-const tokens = new Map<string, { access: string; until: number }>();
-async function access(link: CalendarLink) {
-  const hit = tokens.get(link.refreshTokenEnc);
-  if (hit && hit.until > Date.now()) return hit.access;
-  const t = await refreshAccess(decryptId(link.refreshTokenEnc));
-  tokens.set(link.refreshTokenEnc, { access: t.access_token, until: Date.now() + (t.expires_in - 120) * 1000 });
-  return t.access_token;
-}
-
 async function push(token: string, calendarId: string, from: Date, want: GEvent[]) {
   const have = new Map((await listEvents(token, calendarId, from)).map((e) => [e.id, e]));
   const ms = (x?: { dateTime?: string }) => Date.parse(x?.dateTime ?? "");
@@ -87,10 +79,11 @@ export async function syncCalendar(bid: string): Promise<"off" | "same" | "synce
   try {
     if (!googleConfigured()) return "off";
     link = await calendarLink(bid);
-    if (!link || link.status !== "ok") return "off";
+    if (!link?.sharedWith) return "off";
     const db = await getDb();
-    const where = and(eq(schema.calendarLinks.businessId, bid), eq(schema.calendarLinks.refreshTokenEnc, link.refreshTokenEnc));
     let result: "same" | "synced" = "same", sig = link.syncedSig, calendarId = link.calendarId;
+    const save = (v: Partial<CalendarLink>) => db.update(schema.calendarLinks).set(v)
+      .where(and(eq(schema.calendarLinks.businessId, bid), eq(schema.calendarLinks.calendarId, calendarId))).returning();
     // After writing, look again: a lesson booked while we were writing gets written too, and the newest state always wins.
     for (let round = 0; round < 4; round++) {
       const [b] = await db.select().from(schema.businesses).where(eq(schema.businesses.id, bid)).limit(1);
@@ -99,29 +92,35 @@ export async function syncCalendar(bid: string): Promise<"off" | "same" | "synce
       const want = await desired(b, from.toJSDate());
       const next = hash([calendarId, from.toISODate(), want]);
       if (next === sig) return result;
-      const token = await access(link);
+      const token = await googleAccess();
       try {
         await push(token, calendarId, from.toJSDate(), want);
-        sig = next;
       } catch (e) {
-        // The instructor deleted our calendar: make it again and fill it.
+        // The calendar is gone from Google: make it again, share it with the same person and fill it.
         if (!(e instanceof GoogleError && e.status === 404) || round > 1) throw e;
-        calendarId = await createCalendar(token, CALENDAR_NAME, b.timezone);
-        sig = null;
+        const made = await createCalendar(token, CALENDAR_NAME, b.timezone);
+        let kept = false;
+        try {
+          await shareWith(token, made, link.sharedWith);
+          kept = (await save({ calendarId: made, syncedSig: null })).length > 0;
+        } finally { if (!kept) await deleteCalendar(token, made); } // not shared, or disconnected meanwhile: leave nothing behind
+        if (!kept) return "off";
+        calendarId = made; sig = null;
+        continue;
       }
-      await db.update(schema.calendarLinks).set({ calendarId, syncedSig: sig, lastSyncAt: new Date(), lastError: null }).where(where);
+      sig = next;
+      if (!(await save({ syncedSig: sig, lastSyncAt: new Date(), lastError: null })).length) return "off";
       result = "synced";
     }
     return result;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    const broken = e instanceof GoogleError && e.revoked;
+    const msg = errText(e);
     try {
       const db = await getDb();
-      if (link) await db.update(schema.calendarLinks).set({ lastError: msg, ...(broken ? { status: "broken" as const } : {}) }).where(and(eq(schema.calendarLinks.businessId, bid), eq(schema.calendarLinks.refreshTokenEnc, link.refreshTokenEnc)));
+      if (link) await db.update(schema.calendarLinks).set({ lastError: msg }).where(eq(schema.calendarLinks.businessId, bid));
     } catch { /* the database is down: the next sync tries again */ }
     // The cron retries every few minutes; the same failure is logged once.
-    if (link?.lastError !== msg) await logEvent(bid, "error", "calendar_failed", broken ? "החיבור ליומן גוגל נותק, וצריך לחבר מחדש" : "עדכון יומן גוגל נכשל, הבוט ינסה שוב", { error: msg });
+    if (link?.lastError !== msg) await logEvent(bid, "error", "calendar_failed", "עדכון יומן גוגל נכשל, הבוט ינסה שוב", { error: msg });
     return "failed";
   }
 }
@@ -132,50 +131,109 @@ export async function calendarChanged(bid: string) {
   try { after(() => syncCalendar(bid)); } catch { await syncCalendar(bid); } // outside a request (tests, the built-in timer)
 }
 
-/** Told once, and not at night, that the connection is gone. */
-export async function alertBrokenCalendar(b: Business, now: Date) {
-  const link = await calendarLink(b.id);
-  if (!link || link.status !== "broken" || link.alertedAt || quietNow(b, DateTime.fromJSDate(now, { zone: b.timezone }))) return;
+// ---------- share / stop sharing ----------
+/** Shares the lessons calendar with this address only. Makes the calendar the first time; a new address replaces the old one. */
+export async function shareCalendar(b: Business, email: string): Promise<Done> {
   const db = await getDb();
-  await db.update(schema.calendarLinks).set({ alertedAt: now }).where(eq(schema.calendarLinks.businessId, b.id));
-  await alertInstructor(b, "החיבור ליומן גוגל נותק, ושיעורים חדשים לא נכתבים בו כרגע. לחיבור מחדש כתוב לי: חבר יומן גוגל");
+  try {
+    const token = await googleAccess();
+    let link = await calendarLink(b.id);
+    if (!link) {
+      const calendarId = await createCalendar(token, CALENDAR_NAME, b.timezone);
+      [link] = await db.insert(schema.calendarLinks).values({ businessId: b.id, calendarId }).onConflictDoNothing().returning();
+      if (!link) { await deleteCalendar(token, calendarId); link = (await calendarLink(b.id))!; } // made by a parallel request
+    }
+    const where = eq(schema.calendarLinks.businessId, b.id);
+    let { calendarId } = link;
+    // sharedWith always says who may see the calendar right now, also when Google fails half way.
+    try { await unshareAll(token, calendarId); }
+    catch (e) {
+      if (!(e instanceof GoogleError && e.status === 404)) throw e; // 404: the calendar itself is gone
+      calendarId = await createCalendar(token, CALENDAR_NAME, b.timezone);
+    }
+    await db.update(schema.calendarLinks).set({ calendarId, sharedWith: "" }).where(where);
+    await shareWith(token, calendarId, email);
+    await db.update(schema.calendarLinks).set({ sharedWith: email, syncedSig: null, lastError: null }).where(where);
+    await logEvent(b.id, "info", "calendar_shared", "יומן השיעורים שותף עם המורה", { email });
+  } catch (e) {
+    await logEvent(b.id, "error", "calendar_share_failed", "שיתוף יומן גוגל נכשל", { error: errText(e) });
+    return { ok: false, error: errText(e) };
+  }
+  await syncCalendar(b.id); // a failure here is logged and repaired by the cron
+  return { ok: true };
 }
 
-// ---------- connect / disconnect ----------
-/** After Google's approval screen. Keeps the calendar from an earlier connection when this account still has it. */
-export async function connectCalendar(b: Business, t: { access_token: string; refresh_token: string }) {
-  const db = await getDb();
-  const old = await calendarLink(b.id);
-  let calendarId = "";
-  if (old) calendarId = await getCalendar(t.access_token, old.calendarId).then((c) => c.id).catch(() => "");
-  if (!calendarId) calendarId = await createCalendar(t.access_token, CALENDAR_NAME, b.timezone);
-  const values = { refreshTokenEnc: encryptId(t.refresh_token), calendarId, status: "ok" as const, syncedSig: null, lastError: null, alertedAt: null, connectedAt: new Date() };
-  await db.insert(schema.calendarLinks).values({ businessId: b.id, ...values }).onConflictDoUpdate({ target: schema.calendarLinks.businessId, set: values });
-}
-
-export async function disconnectCalendar(bid: string) {
+/** Deletes the calendar in Google, and with it everybody's access to students' details. The lessons stay here. */
+export async function disconnectCalendar(bid: string): Promise<Done> {
   const link = await calendarLink(bid);
-  if (!link) return false;
+  if (!link) return { ok: true };
+  try { await deleteCalendar(await googleAccess(), link.calendarId); }
+  catch (e) {
+    await logEvent(bid, "error", "calendar_disconnect_failed", "מחיקת יומן גוגל נכשלה, והוא עדיין משותף", { error: errText(e) });
+    return { ok: false, error: errText(e) };
+  }
   const db = await getDb();
-  await db.delete(schema.calendarLinks).where(eq(schema.calendarLinks.businessId, bid));
-  await revoke(decryptId(link.refreshTokenEnc)).catch(() => {}); // already revoked, or Google is down: we forgot the key anyway
-  await logEvent(bid, "info", "calendar_disconnected", "יומן גוגל נותק");
-  return true;
+  await db.delete(schema.calendarLinks).where(and(eq(schema.calendarLinks.businessId, bid), eq(schema.calendarLinks.calendarId, link.calendarId)));
+  await logEvent(bid, "info", "calendar_disconnected", "יומן גוגל נמחק והשיתוף הופסק");
+  return { ok: true };
 }
 
-/** "חבר יומן גוגל" / "נתק יומן" from the instructor's phone. Null = not about the calendar connection. */
-export async function calendarCommand(b: Business, text: string): Promise<string | null> {
-  const t = norm(text);
-  if (!/יומן/.test(t) || t.split(" ").length > 8) return null;
+// ---------- the instructor's chat ----------
+type Step = { cal: "email" } | { cal: "share"; email: string } | { cal: "stop" };
+/** Ties a button to the exact question, so a tap on an old one can't confirm a newer address. */
+const keyOf = (s: Step) => hash(s).slice(0, 8);
+const YES = /^(כן|כן כן|נכון|יאללה|סבבה|אוקי|אוקיי|בדיוק|מאשר|מאשרת)$/, NO = /^(לא|ביטול|בטל|עזוב|טעות)$/;
+
+/** "חבר יומן גוגל" → asks for the address → repeats it and waits for a yes → shares. Returns true when the message was about that. */
+export async function calendarChat(c: Ctx, text: string, reply?: string): Promise<boolean> {
+  const db = await getDb();
+  const [conv] = await db.select({ state: schema.conversations.state }).from(schema.conversations).where(eq(schema.conversations.id, c.conv.id)).limit(1);
+  const saved = conv?.state as unknown as (Step & { at: number }) | null;
+  const step = saved?.cal && Date.now() - saved.at < 30 * 60_000 ? saved : null;
+  const set = (x: Step | null) => db.update(schema.conversations).set({ state: (x ? { ...x, at: Date.now() } : null) as never }).where(eq(schema.conversations.id, c.conv.id));
+  if (saved?.cal) await set(null); // each question waits for one answer; anything else goes on as an ordinary command
+
+  const t = norm(text), email = parseEmail(text);
+  const choices = (s: Step, yes: string) => [{ id: `cal:yes:${keyOf(s)}`, title: yes }, { id: `cal:no:${keyOf(s)}`, title: "לא" }];
+  const askShare = async (to: string) => {
+    const q: Step = { cal: "share", email: to };
+    await set(q);
+    await c.buttons(`לשתף את יומן השיעורים עם הכתובת הזאת?\n\n${to}\n\nכדאי לבדוק כל אות: מי שהכתובת שלו יראה שמות, טלפונים וכתובות של תלמידים.`, choices(q, "כן, לשתף"));
+    return true;
+  };
+  const say = async (m: string) => { await c.text(m); return true; };
+
+  const [, tap, key] = reply?.startsWith("cal:") ? reply.split(":") : [];
+  const question: Step | null = step?.cal === "share" ? { cal: "share", email: step.email } : step?.cal === "stop" ? { cal: "stop" } : null;
+  const yes = tap === "yes" || (!reply && YES.test(t)), no = tap === "no" || (!reply && NO.test(t));
+  if (tap && (!question || key !== keyOf(question))) return say("הבקשה הזאת כבר לא פעילה. אפשר לכתוב שוב: חבר יומן גוגל");
+  if (step && step.cal !== "email" && (yes || no)) {
+    if (no) return say(step.cal === "share" ? "בסדר, לא שיתפתי. לכתובת אחרת כתוב שוב: חבר יומן גוגל" : "בסדר, היומן נשאר מחובר 👍");
+    if (step.cal === "stop") {
+      return say((await disconnectCalendar(c.b.id)).ok ? "ניתקתי ✅ היומן נמחק מגוגל, והשיעורים עצמם נשארו אצלי." : "לא הצלחתי לנתק, והיומן עדיין משותף. אפשר לנסות שוב עוד כמה דקות: נתק יומן");
+    }
+    if (!(await shareCalendar(c.b, step.email)).ok) return say("גוגל לא קיבל את השיתוף. כדאי לבדוק שזאת כתובת של חשבון גוגל, ולנסות שוב: חבר יומן גוגל");
+    const link = await calendarLink(c.b.id);
+    return say(`שיתפתי ✅ גוגל שולח עכשיו מייל אל ${step.email}.\nפותחים אותו, עדיף במחשב, ולוחצים על הקישור שמוסיף את היומן. אחרי זה "${CALENDAR_NAME}" מופיע גם ביומן בטלפון.\n\nהמייל לא הגיע? זה הקישור:\n${addUrl(link!.calendarId)}`);
+  }
+  if (step && step.cal !== "stop" && email) return askShare(email); // the address, or a corrected one
+  if (step?.cal === "email" && /@/.test(text)) { await set({ cal: "email" }); return say("הכתובת לא נראית שלמה. אפשר לכתוב אותה שוב? למשל dani@gmail.com"); }
+
+  if (!/יומן/.test(t) || t.split(" ").length > 10) return false;
+  const link = await calendarLink(c.b.id);
   if (/(^|\s)(נתק|תנתק|לנתק)(\s|$)/.test(t)) {
-    return (await disconnectCalendar(b.id)) ? "ניתקתי את יומן גוגל ✅ מה שכבר נכתב בו נשאר שם, ושיעורים חדשים לא ייכתבו." : "יומן גוגל לא מחובר כרגע.";
+    if (!link) return say("יומן גוגל לא מחובר כרגע.");
+    await set({ cal: "stop" });
+    await c.buttons("לנתק את יומן גוגל? היומן יימחק מגוגל, והשיעורים עצמם יישארו אצלי.", choices({ cal: "stop" }, "כן, לנתק"));
+    return true;
   }
-  if (!/(^|\s)(ל|ה|ב)?(חבר|תחבר|חיבור|סנכרן|תסנכרן|סנכרון|גוגל|google|מחובר)(\s|$)/i.test(t)) return null;
-  if (!googleConfigured()) return "החיבור ליומן גוגל עוד לא הופעל במערכת.";
-  const link = await calendarLink(b.id);
-  if (link?.status === "ok" && !/מחדש|שוב/.test(t)) {
-    const r = await syncCalendar(b.id);
-    return r === "failed" ? "יומן גוגל מחובר, אבל העדכון האחרון לא הצליח. אנסה שוב עוד כמה דקות. אם זה לא מסתדר, כתוב: חבר יומן מחדש" : `יומן גוגל מחובר ומעודכן ✅ השיעורים נמצאים ביומן בשם "${CALENDAR_NAME}".`;
+  if (!/(^|\s)(ל|ה|ב)?(חבר|תחבר|חיבור|שתף|תשתף|שיתוף|סנכרן|תסנכרן|סנכרון|גוגל|google|מחובר)(\s|$)/i.test(t)) return false;
+  if (!googleConfigured()) return say("החיבור ליומן גוגל עוד לא הופעל במערכת.");
+  if (email) return askShare(email);
+  if (link?.sharedWith && !/מחדש|שוב|אחר|אחרת|להחליף|תחליף|החלף/.test(t)) {
+    const r = await syncCalendar(c.b.id);
+    return say(`יומן השיעורים משותף עם ${link.sharedWith}${r === "failed" ? ", אבל העדכון האחרון לא הצליח. אנסה שוב עוד כמה דקות." : " ומעודכן ✅"}\nלא רואה אותו? זה הקישור להוספה, עדיף במחשב:\n${addUrl((await calendarLink(c.b.id))!.calendarId)}\n\nלכתובת אחרת: חבר יומן אחר`);
   }
-  return `כדי שהשיעורים יופיעו ביומן גוגל שלך, פותחים את הקישור ומאשרים:\n${await connectUrl(b.id)}\n\nהבוט יוצר יומן נפרד בשם "${CALENDAR_NAME}" ורואה רק אותו. הקישור אישי ותקף 24 שעות.`;
+  await set({ cal: "email" });
+  return say("לאיזו כתובת של חשבון גוגל לשתף את יומן השיעורים? כתוב לי אותה כאן, למשל dani@gmail.com");
 }

@@ -6,8 +6,8 @@ import { redirect } from "next/navigation";
 import { getDb, schema } from "@/db";
 import type { Student } from "@/db/schema";
 import { bookLesson, encryptId, fullName, normPhone, settingsOf, validIsraeliId } from "@/driving/core";
-import { calendarChanged, disconnectCalendar } from "@/driving/calendar";
-import { messageStudent } from "@/driving/notify";
+import { calendarChanged, disconnectCalendar, parseEmail, shareCalendar } from "@/driving/calendar";
+import { alertInstructor, messageStudent } from "@/driving/notify";
 import { drivingSettings, type Charge, type DrivingSettings } from "@/driving/settings";
 import { requireBusiness } from "@/lib/auth";
 import { logEvent } from "@/lib/log";
@@ -193,10 +193,22 @@ export async function deletePaymentAction(bid: string, paymentId: string, f: For
 }
 
 // ---------- Google Calendar ----------
+export async function shareCalendarAction(bid: string, f: FormData) {
+  const { business } = await requireBusiness(bid);
+  const path = `/b/${bid}/settings`;
+  const email = parseEmail(s(f, "email"));
+  if (!email || email !== s(f, "email").toLowerCase()) back(path, "error", "כתובת המייל לא תקינה");
+  if (email !== s(f, "email2").toLowerCase()) back(path, "error", "שתי הכתובות לא זהות, אז היומן לא שותף. כדאי לבדוק כל אות");
+  const r = await shareCalendar(business, email);
+  if (!r.ok) back(path, "error", `השיתוף לא הצליח: ${r.error.slice(0, 160)}`);
+  await alertInstructor(business, `יומן השיעורים שותף עכשיו עם ${email}. הכתובת לא שלך? כתוב לי: נתק יומן`);
+  back(path, "ok", `היומן שותף עם ${email}. גוגל שולח לשם מייל עם קישור להוספה`);
+}
 export async function disconnectCalendarAction(bid: string) {
   await requireBusiness(bid);
-  await disconnectCalendar(bid);
-  back(`/b/${bid}/settings`, "ok", "היומן נותק. השיעורים שכבר נכתבו בו נשארו שם");
+  const r = await disconnectCalendar(bid);
+  if (!r.ok) back(`/b/${bid}/settings`, "error", `הניתוק לא הצליח, והיומן עדיין משותף: ${r.error.slice(0, 160)}`);
+  back(`/b/${bid}/settings`, "ok", "היומן נמחק מגוגל ואף אחד לא רואה אותו יותר. השיעורים עצמם נשארו כאן");
 }
 
 // ---------- settings ----------
