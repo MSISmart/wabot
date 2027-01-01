@@ -52,7 +52,7 @@ export async function catchUp(b: Business, contact: Contact, conv: Conversation)
   for (const r of rows) {
     const { out } = r.data as unknown as Missed;
     const id = out.type === "buttons" ? out.buttons[0].id : "";
-    if (/^(conf|tres|late|saw|wkset|wkgive|wkok|wktake|wkyes)(:|$)/.test(id)) { const k = id.startsWith("conf:") ? "conf" : id.split(":").slice(0, 2).join(":"); asks.delete(k); asks.set(k, out); }
+    if (/^(conf|tres|late|saw|wkset|wkgive):/.test(id)) { const k = id.startsWith("conf:") ? "conf" : id.split(":").slice(0, 2).join(":"); asks.delete(k); asks.set(k, out); }
     else lines.push(`• ${stamp(r.createdAt)}: ${out.text}`);
   }
   const shown = lines.slice(-12);
@@ -84,6 +84,9 @@ export async function messageStudent(b: Business, s: Student, out: OutMsg | stri
   const msg: OutMsg = typeof out === "string" ? { type: "text", text: out } : out;
   return sendProactive(b, s.phone, msg, template, keep);
 }
+
+/** Never says that a message went out when it didn't: a student who doesn't know is his problem to solve, today. */
+export const sentNote = (ok: boolean) => ok ? "שלחתי הודעה." : "\n⚠️ ההודעה לא יצאה, כי עברו יותר מ-24 שעות מאז שהתלמיד/ה כתב/ה לי. היא תימסר בפעם הבאה שיכתבו, אז כדאי לעדכן גם בטלפון.";
 
 /** No proactive messages at night or on Shabbat. */
 export function quietNow(b: Business, now = DateTime.now().setZone(b.timezone)) {

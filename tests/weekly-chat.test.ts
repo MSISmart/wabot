@@ -66,6 +66,8 @@ async function lessons(s: Student, status = "booked") {
   return (await (await getDb()).select().from(schema.lessons).where(eq(schema.lessons.studentId, s.id)).orderBy(asc(schema.lessons.startAt))).filter((l) => l.status === status)
     .map((l) => DateTime.fromJSDate(l.startAt, { zone: TZ }).toFormat("c HH:mm"));
 }
+/** As if they last wrote 30 hours ago. */
+const away = async (contactId: string) => { await (await getDb()).update(schema.conversations).set({ lastInboundAt: new Date(Date.now() - 30 * 3600_000) }).where(eq(schema.conversations.contactId, contactId)); };
 const all = async () => (await getDb()).select().from(schema.lessons).where(and(eq(schema.lessons.businessId, b.id), eq(schema.lessons.status, "booked")));
 /** Writes a request and confirms it. */
 async function wish(x: { wa: string }, text: string, t = at(2, "10:00"), title = "לשבוע הבא") { const m = await say(x.wa, text, t); return say(x.wa, btn(m, title), t.plus({ minutes: 1 })); }
@@ -302,9 +304,31 @@ describe("after it is out", () => {
     const a = await student("רון");
     await wish(a, "ראשון");
     const d = await jobs(at(5, "18:05"));
-    await (await getDb()).update(schema.conversations).set({ lastInboundAt: new Date(Date.now() - 30 * 3600_000) }).where(eq(schema.conversations.contactId, a.s.contactId!));
+    await away(a.s.contactId!);
     expect(txt(await say(BOSS, btn(d, "מאשר"), at(5, "18:10")))).toMatch(/ההודעה לא הגיעה ל: רון/);
     expect(await lessons(a.s)).toHaveLength(1);
+    // they write again: the hour comes first, before the answer
+    expect((await say(a.wa, "היי", at(6, "21:00")))[0].text).toMatch(/לא הצלחתי לשלוח לך[\s\S]*השיעור שלך לשבוע הבא/);
+    expect(txt(await say(a.wa, "תודה", at(6, "21:01")))).not.toContain("השיעור שלך לשבוע הבא");
+  });
+  it("the instructor is outside the 24 hours when a student asks for another hour: the question waits for him with its buttons", async () => {
+    const { win } = await full();
+    await say(win.wa, btn(await fresh(win.wa), "לא מתאים"), at(6, "21:00"));
+    const { contact } = await contactFor(b, BOSS);
+    await away(contact.id);
+    await say(win.wa, "שני בבוקר", at(6, "21:01"));
+    expect(await fresh(BOSS)).toHaveLength(0);
+    const o = await say(BOSS, "היום", at(6, "21:30"));
+    await away(win.s.contactId!);
+    expect(txt(await say(BOSS, btn(o, "שני"), at(6, "21:31")))).toContain("ההודעה לא יצאה"); // and it doesn't claim the student was told
+    expect((await lessons(win.s))[0]).toMatch(/^1 /);
+  });
+  it("a request to write is not handed over days later", async () => {
+    const a = await student("רון"), c = await student("טל");
+    await wish(c, "ראשון");
+    await away(a.s.contactId!);
+    await jobs(at(4, "18:05"));
+    expect(txt(await say(a.wa, "היי", at(8, "10:00")))).not.toContain("אוספים בקשות עד");
   });
 });
 

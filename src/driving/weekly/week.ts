@@ -243,11 +243,11 @@ export function draftOut(w: Week, p: WeekPlan, title?: string): OutMsg[] {
   return msgs;
 }
 /** Sends on our own initiative. Outside WhatsApp's 24 hours only one short line can go, and the draft waits for him to write. */
-async function tell(b: Business, msgs: OutMsg[], short: string) {
+async function tell(b: Business, msgs: OutMsg[], short: string, keep = true) {
   const wa = instructorWaId(b);
   if (wa) {
     const { contact, conversation } = await contactFor(b, wa);
-    if (!windowOpen(contact, conversation)) return alertInstructor(b, short);
+    if (!windowOpen(contact, conversation)) return alertInstructor(b, short, keep);
   }
   for (const m of msgs) await alertInstructor(b, m);
 }
@@ -436,7 +436,7 @@ export async function weeklyJobs(b: Business, nowDate: Date): Promise<number> {
     if (quiet && !motzash) continue;
     await db.update(schema.weekPlans).set({ reminders: p.reminders + 1, sentAt: nowDate }).where(eq(schema.weekPlans.id, p.id));
     const started = p.weekStart < ws;
-    await tell(b, [{ type: "text", text: `הלו״ז ${started ? "של השבוע" : "לשבוע הבא"} עוד מחכה לאישור שלך, והתלמידים עוד לא יודעים מתי השיעור.${started ? " שעות שכבר עברו לא ייקבעו." : ""}\nכתוב "טיוטה" לראות אותו, או "אשר לוז" לשלוח.` }], `הלו״ז ${started ? "של השבוע" : "לשבוע הבא"} עוד מחכה לאישור שלך. כתוב לי "טיוטה".`);
+    await tell(b, [{ type: "text", text: `הלו״ז ${started ? "של השבוע" : "לשבוע הבא"} עוד מחכה לאישור שלך, והתלמידים עוד לא יודעים מתי השיעור.${started ? " שעות שכבר עברו לא ייקבעו." : ""}\nכתוב "טיוטה" לראות אותו, או "אשר לוז" לשלוח.` }], `הלו״ז ${started ? "של השבוע" : "לשבוע הבא"} עוד מחכה לאישור שלך. כתוב לי "טיוטה".`, false);
     sent++;
   }
   return sent;

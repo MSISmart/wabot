@@ -10,7 +10,7 @@ import type { Ctx } from "./bot";
 import { calendarChat } from "./calendar";
 import { balanceOf, bookLesson, clearedToStart, fullName, lessonPrice, lessonsBetween, lessonsTowardTest, normPhone, settingsOf, studentsOf, testGaps } from "./core";
 import { approvedMessage, kindLabel, passedText, sawQuestion, testDayText } from "./messages";
-import { messageStudent } from "./notify";
+import { messageStudent, sentNote } from "./notify";
 import { weeklyInstructor } from "./weekly/instructor";
 import { slotFreed } from "./weekly/week";
 import { DAY_WORD, matchByName, norm, normCommand, parseTimes, parseAmount, parseDate, parseMethod, parseRange, parseUnits } from "./parse";
@@ -22,8 +22,6 @@ export { sawQuestion };
 export const isInstructor = (b: Business, c: Contact) =>
   c.waId.startsWith("sim-i-") || (!!b.ownerPhone && normPhone(b.ownerPhone) === c.waId);
 
-/** Never says that a message went out when it didn't: a student who doesn't know is his problem to solve, today. */
-const sentNote = (ok: boolean) => ok ? "שלחתי הודעה." : "\n⚠️ ההודעה לא יצאה, כי עברו יותר מ-24 שעות מאז שהתלמיד/ה כתב/ה לי. היא תימסר בפעם הבאה שיכתבו, אז כדאי לעדכן גם בטלפון.";
 const nis = (n: number) => `${n.toLocaleString("he-IL")} ₪`;
 const HELP = `הפקודות שלי (אפשר לכתוב חופשי, אני מבין גם ניסוחים אחרים):
 👥 תלמידים · אשר דני כהן · דחה דני כהן <סיבה>
