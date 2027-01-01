@@ -7,6 +7,7 @@ import { lockConversation } from "@/engine/engine";
 import type { Inbound } from "@/engine/types";
 import { logEvent } from "@/lib/log";
 import { Ctx, handleDrivingMessage } from "./bot";
+import { calendarChanged } from "./calendar";
 import { isInstructor } from "./instructor";
 import { alertInstructor } from "./notify";
 
@@ -56,4 +57,5 @@ export async function handleDriving(b: Business, contact: Contact, conversation:
   } finally {
     await db.update(schema.conversations).set({ lockedUntil: null }).where(eq(schema.conversations.id, conversation.id));
   }
+  await calendarChanged(b.id);
 }

@@ -75,6 +75,10 @@ export async function deleteBusinessAction(bid: string, f: FormData) {
   await requireAdmin();
   const { business } = await requireBusiness(bid);
   if (s(f, "confirm") !== business.name) back(`/b/${bid}/settings`, "error", "כדי למחוק צריך להקליד את שם העסק במדויק");
+  // The calendar in Google holds students' details: it goes first, or nobody would be left to remove it.
+  const { disconnectCalendar } = await import("@/driving/calendar");
+  const cal = await disconnectCalendar(bid);
+  if (!cal.ok) back(`/b/${bid}/settings`, "error", `העסק לא נמחק, כי יומן גוגל שלו עדיין משותף ולא הצלחתי למחוק אותו: ${cal.error.slice(0, 120)}`);
   const db = await getDb();
   await db.delete(schema.businesses).where(eq(schema.businesses.id, bid));
   back("/admin", "ok", `העסק "${business.name}" נמחק`);

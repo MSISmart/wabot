@@ -6,6 +6,7 @@ import { Flash, PageHead } from "@/components/flash";
 import { Submit } from "@/components/ui";
 import { requireAdmin } from "@/lib/auth";
 import { appUrl } from "@/lib/defaults";
+import { googleConfigured } from "@/lib/google";
 
 export default async function Admin({ searchParams }: { searchParams: Promise<{ ok?: string; error?: string }> }) {
   const user = await requireAdmin();
@@ -31,6 +32,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
     { ok: !!process.env.AUTH_SECRET, name: "AUTH_SECRET", what: "הצפנת התחברות" },
     { ok: !!process.env.CRON_SECRET || !process.env.VERCEL, name: "CRON_SECRET", what: "הרצת תזכורות (באירוח serverless)" },
     { ok: !!process.env.OPENAI_API_KEY, name: "OPENAI_API_KEY", what: `הבנת טקסט חופשי (לא חובה). מודל: ${process.env.OPENAI_MODEL || "gpt-4.1-nano"}` },
+    { ok: googleConfigured(), name: "GOOGLE_SERVICE_ACCOUNT", what: "יומן גוגל למורי נהיגה (לא חובה)" },
   ];
 
   return (

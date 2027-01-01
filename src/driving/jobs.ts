@@ -3,6 +3,7 @@ import { and, eq, gte, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import type { Business } from "@/db/schema";
 import { logEvent } from "@/lib/log";
+import { syncCalendar } from "./calendar";
 import { balanceOf, fullName, lessonsBetween, settingsOf } from "./core";
 import { waitingLessons } from "./instructor";
 import { kindLabel } from "./messages";
@@ -22,6 +23,7 @@ export async function runDrivingJobs(now = new Date()) {
       out.payments += await paymentReminders(b, now);
       await askAboutLessons(b, now);
       out.summaries += await dailySummary(b, now);
+      await syncCalendar(b.id); // safety net: normally nothing is left to do
     } catch (e) {
       await logEvent(b.id, "error", "job_failed", "משימה מתוזמנת של בית הספר נכשלה", { error: e instanceof Error ? e.stack : String(e) });
     }

@@ -7,6 +7,7 @@ import { fixWeekday, transcript } from "@/lib/llm";
 import { logEvent } from "@/lib/log";
 import { aiInstructorCommand, isHHMM, isISODate, type InstructorCmd } from "./ai";
 import type { Ctx } from "./bot";
+import { calendarChat } from "./calendar";
 import { balanceOf, bookLesson, clearedToStart, fullName, lessonPrice, lessonsBetween, lessonsTowardTest, normPhone, settingsOf, studentsOf, testGaps } from "./core";
 import { approvedMessage, kindLabel, passedText, sawQuestion, testDayText } from "./messages";
 import { messageStudent } from "./notify";
@@ -31,6 +32,7 @@ const HELP = `הפקודות שלי (אפשר לכתוב חופשי, אני מב
 💰 קיבלתי 360 מדני ביט · מי חייב · הכנסות
 📋 תלמיד דני
 💬 שלח לדני: <הודעה> · שלח לכולם: <הודעה>
+📆 חבר יומן גוגל · נתק יומן
 ↩️ בטל פעולה אחרונה
 ⚙️ מחיר 190 · עצור בוט · הפעל בוט`;
 
@@ -211,6 +213,7 @@ export async function handleInstructor(c: Ctx, inbs: Inbound[]) {
     return runOrConfirm(c, { ...EMPTY, command: how === "pass" ? "passed" : "failed", student: fullName(s) }, s, people, false);
   }
   if (reply?.startsWith("bc:")) return broadcastConfirm(c, reply);
+  if (await calendarChat(c, text, reply)) return;
   const [conv] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, c.conv.id)).limit(1);
   const pending = conv.state as unknown as Pending | null;
   const fresh = !!pending && Date.now() - pending.at < 30 * 60_000;

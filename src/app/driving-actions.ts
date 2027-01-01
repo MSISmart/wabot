@@ -6,8 +6,9 @@ import { redirect } from "next/navigation";
 import { getDb, schema } from "@/db";
 import type { Student } from "@/db/schema";
 import { bookLesson, encryptId, fullName, normPhone, settingsOf, validIsraeliId } from "@/driving/core";
+import { calendarChanged, disconnectCalendar, parseEmail, shareCalendar } from "@/driving/calendar";
 import { approvedMessage } from "@/driving/messages";
-import { messageStudent } from "@/driving/notify";
+import { alertInstructor, messageStudent } from "@/driving/notify";
 import { validDate } from "@/driving/readiness";
 import { drivingSettings, type Charge, type DrivingSettings } from "@/driving/settings";
 import { requireBusiness } from "@/lib/auth";
@@ -74,6 +75,7 @@ export async function saveStudentAction(bid: string, sid: string, f: FormData) {
   if (["active", "passed", "inactive", "pending_approval", "registering", "rejected"].includes(status)) patch.status = status;
   const db = await getDb();
   await db.update(schema.students).set(patch).where(eq(schema.students.id, sid));
+  await calendarChanged(bid); // the name, phone or pickup shown in the calendar may have changed
   back(path, "ok", "הפרטים נשמרו");
 }
 
@@ -128,6 +130,7 @@ export async function addLessonAction(bid: string, f: FormData) {
     const label = kind === "lesson" ? "שיעור" : kind === "internal_test" ? "טסט פנימי" : "טסט";
     await messageStudent(business, st, `היי ${st.firstName}, נקבע לך ${label} 📅 ${d.toFormat("d/M")} בשעה ${time}.`, { name: cfg.templates.studentNotice, params: [st.firstName, `נקבע לך ${label} ב-${d.toFormat("d/M")} בשעה ${time}`] });
   }
+  await calendarChanged(bid);
   back(back2, "ok", "נקבע");
 }
 
@@ -156,6 +159,7 @@ export async function lessonStatusAction(bid: string, lessonId: string, f: FormD
   } else if (action === "delete") {
     await db.delete(schema.lessons).where(eq(schema.lessons.id, l.id));
   }
+  await calendarChanged(bid);
   back(back2, "ok", "עודכן");
 }
 
@@ -203,6 +207,25 @@ export async function deletePaymentAction(bid: string, paymentId: string, f: For
   const db = await getDb();
   if (isUuid(paymentId)) await db.delete(schema.payments).where(and(eq(schema.payments.id, paymentId), eq(schema.payments.businessId, bid)));
   back(s(f, "back") || `/b/${bid}/payments`, "ok", "התשלום נמחק");
+}
+
+// ---------- Google Calendar ----------
+export async function shareCalendarAction(bid: string, f: FormData) {
+  const { business } = await requireBusiness(bid);
+  const path = `/b/${bid}/settings`;
+  const email = parseEmail(s(f, "email"));
+  if (!email || email !== s(f, "email").toLowerCase()) back(path, "error", "כתובת המייל לא תקינה");
+  if (email !== s(f, "email2").toLowerCase()) back(path, "error", "שתי הכתובות לא זהות, אז היומן לא שותף. כדאי לבדוק כל אות");
+  const r = await shareCalendar(business, email);
+  if (!r.ok) back(path, "error", `השיתוף לא הצליח: ${r.error.slice(0, 160)}`);
+  await alertInstructor(business, `יומן השיעורים שותף עכשיו עם ${email}. הכתובת לא שלך? כתוב לי: נתק יומן`);
+  back(path, "ok", `היומן שותף עם ${email}. גוגל שולח לשם מייל עם קישור להוספה`);
+}
+export async function disconnectCalendarAction(bid: string) {
+  await requireBusiness(bid);
+  const r = await disconnectCalendar(bid);
+  if (!r.ok) back(`/b/${bid}/settings`, "error", `הניתוק לא הצליח, והיומן עדיין משותף: ${r.error.slice(0, 160)}`);
+  back(`/b/${bid}/settings`, "ok", "היומן נמחק מגוגל ואף אחד לא רואה אותו יותר. השיעורים עצמם נשארו כאן");
 }
 
 // ---------- settings ----------

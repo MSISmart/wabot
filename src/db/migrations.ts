@@ -19,5 +19,9 @@ export const migrations: { name: string; sql: string }[] = [
   {
     "name": "0004_mushy_dexter_bennett.sql",
     "sql": "ALTER TABLE \"lessons\" ADD COLUMN \"confirmed_at\" timestamp with time zone;\nALTER TABLE \"students\" ADD COLUMN \"birth_date\" text;\nALTER TABLE \"students\" ADD COLUMN \"medical_seen_at\" timestamp with time zone;\nALTER TABLE \"students\" ADD COLUMN \"medical_date\" text;\nALTER TABLE \"students\" ADD COLUMN \"terms_version\" text DEFAULT '' NOT NULL;\nALTER TABLE \"students\" ADD COLUMN \"terms_accepted_at\" timestamp with time zone;\nALTER TABLE \"students\" ADD COLUMN \"theory_date\" text;\nALTER TABLE \"students\" ADD COLUMN \"school_registered_at\" timestamp with time zone;\nALTER TABLE \"students\" ADD COLUMN \"internal_test_passed_at\" timestamp with time zone;\nALTER TABLE \"students\" ADD COLUMN \"fee_paid_at\" timestamp with time zone;\nALTER TABLE \"students\" ADD COLUMN \"topics\" jsonb DEFAULT '[]'::jsonb NOT NULL;"
+  },
+  {
+    "name": "0005_living_quentin_quire.sql",
+    "sql": "CREATE TABLE \"calendar_links\" (\n\t\"business_id\" uuid PRIMARY KEY NOT NULL,\n\t\"calendar_id\" text NOT NULL,\n\t\"shared_with\" text DEFAULT '' NOT NULL,\n\t\"synced_sig\" text,\n\t\"last_sync_at\" timestamp with time zone,\n\t\"last_error\" text,\n\t\"created_at\" timestamp with time zone DEFAULT now() NOT NULL\n);\n\nALTER TABLE \"calendar_links\" ADD CONSTRAINT \"calendar_links_business_id_businesses_id_fk\" FOREIGN KEY (\"business_id\") REFERENCES \"public\".\"businesses\"(\"id\") ON DELETE cascade ON UPDATE no action;"
   }
 ];
