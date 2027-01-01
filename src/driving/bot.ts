@@ -15,6 +15,8 @@ import { handleInstructor, isInstructor, sawQuestion } from "./instructor";
 import { kindLabel } from "./messages";
 import { readMinistrySms } from "./ministry-sms";
 import { alertInstructor } from "./notify";
+import { askWeekly, changeLesson, weeklyReply, weeklyText } from "./weekly/student";
+import { slotFreed } from "./weekly/week";
 import { addMonths, LESSON_AGE_MONTHS, parseBirthDate, showDate } from "./readiness";
 import { acceptsTerms, termsVersionOf } from "./terms";
 import { hoursText } from "@/lib/defaults";
@@ -345,6 +347,8 @@ async function active(c: Ctx, s: Student, text: string, reply?: string, media: I
   // taps on buttons and list rows
   if (reply) {
     const fd = (s.flow?.data ?? {}) as BookData;
+    const weekly = await weeklyReply(c, s, reply);
+    if (weekly !== false) return weekly;
     if (reply.startsWith("terms:ok:")) return termsAccepted(c, s, reply.slice(9));
     if (reply === "terms:ask") { await setFlow(s, "idle"); return humanHandoff(c, s, "יש לי שאלה על התנאים"); }
     if (reply.startsWith("menu:")) return handleMenuReply(c, s, reply);
@@ -392,6 +396,11 @@ async function active(c: Ctx, s: Student, text: string, reply?: string, media: I
   // a plain yes/no to the question the bot just asked
   if (s.flow?.flow === "cancelling" && /^(כן|לבטל|בטל)/.test(t) && s.flow.data.lessonId) return cancelLesson(c, s, s.flow.data.lessonId as string);
   if (s.flow?.flow === "cancelling" && /^(לא|השאר|עזוב)/.test(t)) { await setFlow(s, "idle"); return c.text("מעולה, השיעור נשאר 👍"); }
+
+  if (c.st.weekly.on) {
+    const r = await weeklyText(c, s, text, staticIntent(t), await upcomingLessons(s.id));
+    if (r !== false) return r;
+  }
 
   // Free text: the AI reads it with the whole conversation; code decides what happens.
   if (drivingAiOn(c.b)) {
@@ -543,6 +552,7 @@ async function startMove(c: Ctx, s: Student, lessonId: string, wish: BookData) {
     await alertInstructor(c.b, `${fullName(s)} ביקש להזיז את השיעור ב${c.fmtLesson(l)} (פחות מ-${c.st.cancelMinHours} שעות לפני).`);
     return c.text(`אי אפשר להזיז לבד פחות מ-${c.st.cancelMinHours} שעות לפני השיעור. העברתי את הבקשה למורה, והוא יחזור אליך 🙏`);
   }
+  if (c.st.weekly.on) return changeLesson(c, s, [l], null);
   return booking(c, s, { ...wish, units: wish.units ?? l.units, moveFrom: l.id });
 }
 
@@ -616,6 +626,8 @@ async function ownLesson(s: Student, id: string) {
 }
 
 async function booking(c: Ctx, s: Student, dIn: BookData): Promise<unknown> {
+  // Weekly timetable: no road from a student's message leads to a lesson without the instructor.
+  if (c.st.weekly.on) return askWeekly(c, s);
   const { rangeNoted, ...d0 } = dIn;
   let d: BookData = d0;
   const st = c.st;
@@ -786,6 +798,7 @@ async function cancelLesson(c: Ctx, s: Student, lessonId: string) {
   await db.update(schema.lessons).set({ status: "cancelled", cancelledAt: new Date(), cancelledBy: "student" }).where(eq(schema.lessons.id, l.id));
   await c.buttons(`השיעור ב${c.fmtLesson(l)} בוטל ✅\nלקבוע מועד אחר?`, [{ id: "act:book", title: "לקבוע מועד אחר" }, { id: "act:later", title: "לא עכשיו" }]);
   if (c.st.notifyOnCancel) await alertInstructor(c.b, `שיעור בוטל ❌ ${fullName(s)}: ${c.fmtLesson(l)}`);
+  await slotFreed(c.b, l, c.now);
 }
 
 // ---------- info ----------
@@ -796,7 +809,7 @@ async function balanceReply(c: Ctx, s: Student) {
 }
 async function nextLessons(c: Ctx, s: Student) {
   const list = await upcomingLessons(s.id, 5);
-  if (!list.length) return c.text("אין לך שיעורים קבועים קדימה. רוצה לקבוע? כתוב לי מתי נוח לך 🙂");
+  if (!list.length) return c.text(`אין לך שיעורים קבועים קדימה. ${c.st.weekly.on ? "השעה לשבוע הבא תגיע אחרי שהמורה יסגור את הלו״ז. אם עוד לא כתבת מתי נוח לך, אפשר לכתוב לי עכשיו 🙂" : "רוצה לקבוע? כתוב לי מתי נוח לך 🙂"}`);
   return c.text(`השיעורים הקרובים שלך:\n${list.map((l) => `• ${c.fmtLesson(l)}`).join("\n")}`);
 }
 async function lessonCount(c: Ctx, s: Student) {

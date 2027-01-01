@@ -51,6 +51,20 @@ export function DrivingSettings({ business: b }: { business: Business }) {
             <Num name="maxLessonsPerDay" label="מקסימום שיעורים לתלמיד ביום" value={c.maxLessonsPerDay} max={5} hint="0 = בלי הגבלה" />
           </fieldset>
           <fieldset className="grid gap-4 sm:grid-cols-3">
+            <legend className="mb-2 font-medium">לו״ז שבועי חכם</legend>
+            <div className="sm:col-span-3"><Check name="w_on" label="תלמידים כותבים מתי נוח להם, והבוט בונה לו״ז שבועי שאני מאשר" on={c.weekly.on} hint="כשזה כבוי, כל תלמיד קובע לבד שעה פנויה. אף תלמיד לא מקבל שעה לפני שאישרת את הלו״ז." /></div>
+            <div><label className="label" htmlFor="w_cutoffAt">סגירת בקשות ביום שישי</label><input id="w_cutoffAt" name="w_cutoffAt" type="time" defaultValue={c.weekly.cutoffAt} className="input" /><p className="hint mt-0.5">מי שכותב אחרי השעה הזאת משובץ אחרון</p></div>
+            <div><label className="label" htmlFor="w_draftAt">טיוטה אליי ביום שישי</label><input id="w_draftAt" name="w_draftAt" type="time" defaultValue={c.weekly.draftAt} className="input" /><p className="hint mt-0.5">ריק = 18:00, או 13:00 אם סימנת בלי הודעות בשבת</p></div>
+            <div><label className="label" htmlFor="w_askAt">תזכורת ביום חמישי למי שלא כתב</label><input id="w_askAt" name="w_askAt" type="time" defaultValue={c.weekly.askAt} className="input" /><p className="hint mt-0.5">ריק = בלי תזכורת</p></div>
+            <Num name="w_travel" label="נסיעה בין יישובים שונים (דקות)" value={c.weekly.travelMinutes} max={120} />
+            <Num name="w_breakAfter" label="הפסקה אחרי רצף של (דקות)" value={c.weekly.breakAfterMinutes} max={600} hint="0 = בלי כלל" />
+            <Num name="w_break" label="אורך ההפסקה (דקות)" value={c.weekly.breakMinutes} min={5} max={180} />
+            <div className="sm:col-span-3"><label className="label" htmlFor="w_pairs">זמני נסיעה מיוחדים, שורה לכל זוג יישובים</label><textarea id="w_pairs" name="w_pairs" rows={3} className="input" placeholder="חיפה, עפולה, 30" defaultValue={Object.entries(c.weekly.travel).map(([k, v]) => `${k.split("|").join(", ")}, ${v}`).join("\n")} /></div>
+            <div><label className="label" htmlFor="w_debt">תלמיד עם חוב</label><select id="w_debt" name="w_debt" defaultValue={c.weekly.debt} className="input"><option value="flag">לשבץ ולסמן לי</option><option value="last">לשבץ אחרון</option><option value="block">לא לשבץ</option></select></div>
+            <Num name="w_debtOver" label="חוב מעל (₪)" value={c.weekly.debtOver} hint="0 = להתעלם מחובות" />
+            <div><label className="label" htmlFor="w_silent">מי שלא שלח בקשה</label><select id="w_silent" name="w_silent" defaultValue={c.weekly.silent} className="input"><option value="skip">לא לשבץ, ולהראות לי</option><option value="repeat">לפי הבקשה מהשבוע הקודם</option></select></div>
+          </fieldset>
+          <fieldset className="grid gap-4 sm:grid-cols-3">
             <legend className="mb-2 font-medium">ביטולים</legend>
             <Num name="cancelMinHours" label="תלמיד מבטל לבד עד (שעות לפני)" value={c.cancelMinHours} max={72} />
             <ChargeSel name="lateCancelCharge" label="חיוב על ביטול מאוחר" value={c.lateCancelCharge} />

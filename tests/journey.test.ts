@@ -155,3 +155,87 @@ describe("a season, booked lesson by lesson", () => {
     expect(bad).toEqual([]);
   }, 600_000);
 });
+
+describe("a season with the weekly timetable", () => {
+  it("requests, Friday's draft, approval, a cancellation, a switch of mode in the middle of a week, and the calendar always equal", async () => {
+    seen.clear();
+    let sun = now().plus({ weeks: 1 }); while (sun.weekday !== 7) sun = sun.plus({ days: 1 }); at(sun.set({ hour: 9, minute: 0, second: 0, millisecond: 0 }));
+    b = await createBusiness({ name: "מורה עם לו״ז", kind: "driving", ownerPhone: INS });
+    const db = await getDb();
+    [b] = await db.update(schema.businesses).set({ settings: { ...b.settings, driving: { ...settingsOf(b), blockHolidays: false } } }).where(eq(schema.businesses.id, b.id)).returning();
+    log.push("\n\n################ לו״ז שבועי ################");
+    await say(INS, "חבר יומן גוגל"); await say(INS, "moreh2@gmail.com"); await tap(INS, "כן, לשתף");
+    const names = ["נועה לוי", "יובל דגן", "איתמר שקד", "מיכל ברק", "רותם פז", "עידו גל"];
+    const wishes = ["רק שישי", "אחרי ארבע, לא שלישי", "שני או רביעי בבוקר", "רק שישי בבוקר", "כל יום אחרי 15:00", "ראשון או חמישי"];
+    const wa = names.map((_, i) => `97254600000${i}`);
+    for (let i = 0; i < names.length; i++) {
+      const birth = i === 4 ? now().minus({ months: 198 }).plus({ days: 20 }).toFormat("d.M.yyyy") : "1.2.2008"; // רותם may start only in 20 days
+      await signUp(wa[i], names[i], birth); await say(INS, `אשר ${names[i]}`); await tap(INS, "ראיתי");
+    }
+    expect((await row(wa[4])).status).toBe("active");
+    // one lesson booked the simple way before he switches
+    expect(await say(wa[0], `תקבע לי ל-${now().plus({ days: 3 }).toFormat("d/M")} ב-10`)).toContain("נקבע ✅");
+    const on = await say(INS, "הפעל לוז שבועי"); expect(on).toMatch(/לו״ז|שבועי/);
+    expect((await lessons(wa[0])).filter((l) => l.status === "booked")).toHaveLength(1);
+    const opens = DateTime.fromISO((await row(wa[4])).birthDate!, { zone: TZ }).plus({ months: 198 });
+
+    const fridayOnly: number[] = [];
+    for (let w = 0; w < 5; w++) {
+      const sunday = now().startOf("day").set({ hour: 9 });
+      await until(sunday.plus({ days: 4 }).set({ hour: 16 })); // Thursday: everybody writes
+      await news(INS);
+      for (let i = 0; i < names.length; i++) {
+        await news(wa[i]);
+        if (w === 2 && i === 5) continue; // doesn't answer this week
+        const r = await say(wa[i], wishes[i]);
+        if (i === 4 && opens > sunday.plus({ days: 12 })) { expect(r, "under age all that week").toContain("16 וחצי"); continue; }
+        expect(r, `${names[i]}: ${wishes[i]}`).toContain("הבנתי ככה"); expect(r).not.toContain("נקבע ✅");
+        await tap(wa[i], "נכון, לשבוע הבא");
+      }
+      await say(INS, "מחר"); // keeps his window open
+      await until(sunday.plus({ days: 5 }).set({ hour: 13, minute: 15 }));
+      const draft = await news(INS); const text = draft.map((m) => m.text).join("\n");
+      expect(text, `week ${w}: a draft`).toContain("נועה"); expect(draft.some((m) => btns(m).some((x) => x.title.includes("מאשר")))).toBe(true);
+      const booked = (await db.select().from(schema.lessons).where(and(eq(schema.lessons.businessId, b.id), eq(schema.lessons.status, "booked"), gte(schema.lessons.startAt, now().toJSDate())))).length;
+      expect(booked, "nothing is booked before he approves").toBe(0);
+      if (w === 1) { const why = await say(INS, "למה יובל דגן?"); expect(why).toContain("יובל"); const ch = await say(INS, "תעביר את איתמר שקד לרביעי ב-11:20"); expect(ch).toMatch(/11:20/); }
+      const sent = await tap(INS, "מאשר, לשלוח"); expect(sent).toContain("נשלח ✅");
+      await sameInGoogle(`week ${w}, published`);
+      const from = sunday.plus({ days: 7 }).startOf("day"), to = from.plus({ days: 7 });
+      for (let i = 0; i < names.length; i++) {
+        const got = (await news(wa[i])).map((m) => m.text).join("\n");
+        const mine = (await lessons(wa[i])).filter((l) => l.status === "booked" && l.startAt >= from.toJSDate() && l.startAt < to.toJSDate()).map((l) => DateTime.fromJSDate(l.startAt, { zone: TZ }));
+        for (const d of mine) {
+          expect(got, `${names[i]} was told the hour`).toContain(d.toFormat("HH:mm"));
+          if (i === 0 || i === 3) { expect(d.weekday).toBe(5); fridayOnly.push(w); }
+          if (i === 1) { expect(d.hour).toBeGreaterThanOrEqual(16); expect(d.weekday).not.toBe(2); }
+          if (i === 2 && w !== 1) { expect([1, 3]).toContain(d.weekday); expect(d.hour).toBeLessThan(12); }
+          if (i === 4) expect(d.toISODate()! >= opens.toISODate()!).toBe(true);
+        }
+        if (w === 1 && i === 2) expect(mine[0].toFormat("ccc HH:mm", { locale: "en" })).toBe("Wed 11:20");
+        if (!(i === 4 && opens > from.plus({ days: 5 })) && !(w === 2 && i === 5)) expect(mine.length, `week ${w}: ${names[i]} got a lesson`).toBeGreaterThan(0);
+        if (w === 2 && i === 5) expect(mine).toHaveLength(0);
+      }
+      if (w === 3) { // someone can't make it, and the instructor hears who else wanted the hour
+        await tap(wa[3], "לא מתאים לי"); await tap(wa[3], "לבטל בלי להחליף"); await tap(wa[3], "כן, לבטל").catch(() => ""); await sameInGoogle("after a cancellation"); await news(INS);
+      }
+      await until(sunday.plus({ days: 7 }));
+      await news(INS);
+    }
+    expect(new Set(fridayOnly).size).toBe(5); // both Friday-only students got a Friday, every week
+
+    // the lessons of the week are confirmed in the evening exactly like any other
+    await say(INS, "היום"); await until(now().set({ hour: 21, minute: 45 })); await news(INS); expect(await say(INS, "הכל התקיים")).toMatch(/אישרתי|אין שיעורים/);
+
+    // back to simple booking in the middle of a week: what is booked stays, and the next lesson is booked at once
+    await until(now().plus({ days: 2 }).set({ hour: 10 }));
+    const before = (await lessons(wa[0])).filter((l) => l.status === "booked" && +l.startAt > Date.now()).length;
+    await say(INS, "כבה לוז שבועי");
+    expect((await lessons(wa[0])).filter((l) => l.status === "booked" && +l.startAt > Date.now())).toHaveLength(before);
+    const day = now().plus({ days: 5 }).weekday > 5 ? now().plus({ days: 7 }) : now().plus({ days: 5 });
+    expect(await say(wa[1], `תקבע לי ל-${day.toFormat("d/M")} ב-10:20`)).toMatch(/נקבע ✅[\s\S]*10:20/);
+    await sameInGoogle("after switching back");
+    const bad = (await db.select().from(schema.events).where(and(eq(schema.events.businessId, b.id), eq(schema.events.level, "error")))).map((e) => `${e.message} ${JSON.stringify(e.data).slice(0, 300)}`);
+    expect(bad).toEqual([]);
+  }, 600_000);
+});

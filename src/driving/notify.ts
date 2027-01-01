@@ -52,7 +52,7 @@ export async function catchUp(b: Business, contact: Contact, conv: Conversation)
   for (const r of rows) {
     const { out } = r.data as unknown as Missed;
     const id = out.type === "buttons" ? out.buttons[0].id : "";
-    if (/^(conf|tres|late|saw):/.test(id)) { const k = id.startsWith("conf:") ? "conf" : id.split(":").slice(0, 2).join(":"); asks.delete(k); asks.set(k, out); }
+    if (/^(conf|tres|late|saw|wkset|wkgive|wkok|wktake|wkyes)(:|$)/.test(id)) { const k = id.startsWith("conf:") ? "conf" : id.split(":").slice(0, 2).join(":"); asks.delete(k); asks.set(k, out); }
     else lines.push(`• ${stamp(r.createdAt)}: ${out.text}`);
   }
   const shown = lines.slice(-12);

@@ -11,6 +11,8 @@ import { calendarChat } from "./calendar";
 import { balanceOf, bookLesson, clearedToStart, fullName, lessonPrice, lessonsBetween, lessonsTowardTest, normPhone, settingsOf, studentsOf, testGaps } from "./core";
 import { approvedMessage, kindLabel, passedText, sawQuestion, testDayText } from "./messages";
 import { messageStudent } from "./notify";
+import { weeklyInstructor } from "./weekly/instructor";
+import { slotFreed } from "./weekly/week";
 import { DAY_WORD, matchByName, norm, normCommand, parseTimes, parseAmount, parseDate, parseMethod, parseRange, parseUnits } from "./parse";
 import { addMonths, LESSON_AGE_MONTHS, parseBirthDate, parsePastDate, showDate } from "./readiness";
 import { change, lastUndoable, remember, undo, type Change } from "./undo";
@@ -36,6 +38,7 @@ const HELP = `הפקודות שלי (אפשר לכתוב חופשי, אני מב
 💬 שלח לדני: <הודעה> · שלח לכולם: <הודעה>
 📆 חבר יומן גוגל · נתק יומן
 ↩️ בטל פעולה אחרונה
+🗓 הפעל לוז שבועי · טיוטה · אשר לוז · תעביר את דני לשלישי ב-10 · למה דני?
 ⚙️ מחיר 190 · עצור בוט · הפעל בוט`;
 
 /** Waiting for the instructor: a student pick (several name matches), a broadcast, or a yes/no on something the AI understood. */
@@ -169,7 +172,9 @@ function staticCommand(text: string, now: DateTime): InstructorCmd | null {
   if ((m = t.match(/^(?:יום חופש|חופש)(?: ב?)?(.*)/))) return { ...base, command: "dayoff", date: parseDate(m[1] || "היום", now) };
   if ((m = t.match(/^(?:תחסום|חסום|לחסום|תחסמי)(?: לי)? (.+)/))) {
     const r = parseRange(m[1]);
-    return { ...base, command: r ? "block" : "dayoff", date: parseDate(m[1], now) ?? now.toISODate(), time: r?.[0] ?? null, time_to: r?.[1] ?? null };
+    // The hours out first: "שלישי 14-16" was read as the date 14/16, which doesn't exist, and today was blocked instead.
+    const day = r ? m[1].replace(/\d{1,2}(?::\d{2})?\s*(?:-|–|עד)\s*\d{1,2}(?::\d{2})?/, " ") : m[1];
+    return { ...base, command: r ? "block" : "dayoff", date: parseDate(day, now) ?? now.toISODate(), time: r?.[0] ?? null, time_to: r?.[1] ?? null };
   }
   if ((m = t.match(/^(?:קיבלתי|התקבל|התקבלו|שילם|שילמה) (.+)/))) {
     const amount = parseAmount(m[1]);
@@ -217,6 +222,8 @@ export async function handleInstructor(c: Ctx, inbs: Inbound[]) {
   }
   if (reply?.startsWith("bc:")) return broadcastConfirm(c, reply);
   if (await calendarChat(c, text, reply)) return;
+  const weekly = await weeklyInstructor(c, text, reply, people);
+  if (weekly !== false) return weekly;
   const [conv] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, c.conv.id)).limit(1);
   const pending = conv.state as unknown as Pending | null;
   const fresh = !!pending && Date.now() - pending.at < 30 * 60_000;
@@ -449,7 +456,8 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
       await remember(c.b, { label: `ביטול השיעור של ${fullName(s)}, ${c.fmtLesson(l)}`, sid: s.id, changes: chs, tell: `השיעור ב${c.fmtLesson(l)} לא בוטל, הוא נשאר קבוע.` });
       const ok = await messageStudent(c.b, s, { type: "buttons", text: `היי ${s.firstName}, המורה ביטל את השיעור ב${c.fmtLesson(l)} 🙏\nלקבוע מועד אחר?`, buttons: [{ id: "act:book", title: "לקבוע מועד אחר" }, { id: "act:later", title: "לא עכשיו" }] },
         { name: st.templates.studentNotice, params: [s.firstName, `השיעור ב${c.fmtLesson(l)} בוטל על ידי המורה`] });
-      return c.text(`ביטלתי ✅ ${fullName(s)}, ${c.fmtLesson(l)}. ${sentNote(ok)}${l.kind === "external_test" ? "\n⚠️ זה ביטל רק את הרישום ביומן. בברוש הטסט עדיין קבוע." : ""}`);
+      await c.text(`ביטלתי ✅ ${fullName(s)}, ${c.fmtLesson(l)}. ${sentNote(ok)}${l.kind === "external_test" ? "\n⚠️ זה ביטל רק את הרישום ביומן. בברוש הטסט עדיין קבוע." : ""}`);
+      return slotFreed(c.b, l, c.now);
     }
     case "no_show": {
       const [l] = await db.select().from(schema.lessons).where(and(eq(schema.lessons.studentId, s.id), inArray(schema.lessons.status, ["booked", "completed"]), lt(schema.lessons.startAt, new Date()))).orderBy(schema.lessons.startAt).then((r) => r.reverse());
@@ -574,12 +582,12 @@ async function approve(c: Ctx, s: Student) {
 }
 
 // ---------- did the lessons take place? ----------
-/** Lessons that ended in the last two weeks and he hasn't said anything about. Tests are asked about apart. */
+/** Lessons that ended in the last two months and he hasn't said anything about. Tests are asked about apart. */
 export async function waitingLessons(c: Pick<Ctx, "b">, now = new Date()) {
   const db = await getDb();
   return db.select({ l: schema.lessons, s: schema.students }).from(schema.lessons).innerJoin(schema.students, eq(schema.students.id, schema.lessons.studentId))
     .where(and(eq(schema.lessons.businessId, c.b.id), inArray(schema.lessons.status, ["booked", "completed"]), isNull(schema.lessons.confirmedAt), ne(schema.lessons.kind, "external_test"),
-      lt(schema.lessons.endAt, now), gte(schema.lessons.endAt, new Date(now.getTime() - 14 * 864e5)))).orderBy(schema.lessons.startAt);
+      lt(schema.lessons.endAt, now), gte(schema.lessons.endAt, new Date(now.getTime() - 60 * 864e5)))).orderBy(schema.lessons.startAt);
 }
 async function confirmLessons(c: Ctx, rows: Awaited<ReturnType<typeof waitingLessons>>) {
   if (!rows.length) return c.text("אין שיעורים שמחכים לאישור 👌");
