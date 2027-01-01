@@ -5,7 +5,9 @@ import { and, asc, eq, gt, gte, inArray, lt, lte, ne, sql } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import type { Business, Lesson, Student } from "@/db/schema";
 import { dayIndex } from "@/lib/time";
+import { expiringDocs, HARD, lessonBlockers, showDate, studentWhy, testBlockers, type Blocker, type Facts, type Rules } from "./readiness";
 import { drivingSettings, type DrivingSettings } from "./settings";
+import { termsVersionOf } from "./terms";
 
 export const settingsOf = (b: Business): DrivingSettings => drivingSettings(b.settings);
 export const nowIn = (b: Business): DateTime => DateTime.now().setZone(b.timezone);
@@ -178,8 +180,47 @@ export async function openDays(b: Business, units: number, now: DateTime = nowIn
   return days;
 }
 
+// ---------- may this student have a lesson on this day? ----------
+export const rulesOf = (b: Business): Rules => {
+  const st = settingsOf(b);
+  return { minLessons: st.minLessonsForTest, requireInternalTest: st.requireInternalTest, theoryBeforeLessons: st.theoryFirst, termsVersion: termsVersionOf(st.termsText) };
+};
+export const factsOf = (s: Student, x: { hadLesson: boolean; confirmedUnits?: number }): Facts => ({
+  approved: !["registering", "pending_approval", "rejected"].includes(s.status), licensed: s.status === "passed",
+  birthDate: s.birthDate, medicalSeenAt: s.medicalSeenAt, medicalDate: s.medicalDate, theoryDate: s.theoryDate, termsVersion: s.termsVersion,
+  hadLesson: x.hadLesson, schoolRegisteredAt: s.schoolRegisteredAt, confirmedUnits: x.confirmedUnits ?? 0, internalTestPassedAt: s.internalTestPassedAt, feePaidAt: s.feePaidAt,
+});
+export type Clearance = { ok: true } | { ok: false; blockers: Blocker[]; forStudent: string; forInstructor: string };
+const clearance = (bs: Blocker[]): Clearance => bs.length
+  ? { ok: false, blockers: bs, forStudent: studentWhy(bs), forInstructor: bs.map((x) => x.instructor).join("\n") } : { ok: true };
+
+export async function hadLesson(studentId: string, exec?: Exec): Promise<boolean> {
+  const db = exec ?? (await getDb());
+  const [l] = await db.select({ id: schema.lessons.id }).from(schema.lessons)
+    .where(and(eq(schema.lessons.studentId, studentId), eq(schema.lessons.kind, "lesson"), inArray(schema.lessons.status, ["booked", "completed"]), lt(schema.lessons.endAt, new Date()))).limit(1);
+  return !!l;
+}
+/**
+ * The one check before any lesson: age on that day, the ministry's approval as the instructor marked it, his terms.
+ * bookLesson runs it again inside its transaction, so no path can skip it. Scheduling code can ask it for many days:
+ * read hadLesson once and call clearedOn.
+ */
+export const clearedOn = (b: Business, s: Student, dateISO: string, had: boolean): Clearance => clearance(lessonBlockers(factsOf(s, { hadLesson: had }), dateISO, rulesOf(b)));
+export const clearedToStart = async (b: Business, s: Student, dateISO: string, exec?: Exec): Promise<Clearance> => clearedOn(b, s, dateISO, await hadLesson(s.id, exec));
+/** Everything still open before a practical test on this day, the instructor's own papers included. */
+export async function testGaps(b: Business, s: Student, dateISO: string, todayISO: string): Promise<Blocker[]> {
+  const st = settingsOf(b);
+  const confirmedUnits = lessonsTowardTest(s, await balanceOf(s.id), st);
+  const docs: Blocker[] = expiringDocs(st.expiries, todayISO).concat(expiringDocs(st.expiries, dateISO, 0)).filter((d, i, a) => a.findIndex((x) => x.what === d.what) === i)
+    .map((d) => ({ code: "instructor_docs", instructor: `${d.what} בתוקף רק עד ${showDate(d.until)}` }));
+  return [...testBlockers(factsOf(s, { hadLesson: true, confirmedUnits }), dateISO, rulesOf(b)), ...docs];
+}
+
 // ---------- booking ----------
-export type BookResult = { ok: true; lesson: Lesson } | { ok: false; reason: "taken" | "rules"; message: string };
+export type BookResult = { ok: true; lesson: Lesson }
+  | { ok: false; reason: "taken" | "rules"; message: string }
+  /** "blocked": not allowed to drive yet. "gaps": a test with something still open, which only the instructor may pass over (allowGaps). */
+  | { ok: false; reason: "blocked" | "gaps"; message: string; blockers: Blocker[]; forStudent: string };
 
 /** Student-side rules that sit on top of free time. Instructors bypass them. */
 export async function studentRuleCheck(b: Business, student: Student, dateISO: string, exceptLessonId?: string): Promise<string | null> {
@@ -229,13 +270,28 @@ export async function bookLesson(b: Business, input: {
   kind?: Lesson["kind"]; fixedPrice?: number | null; pickup?: string; ignoreHours?: boolean; now?: DateTime;
   /** Moving a lesson: this lesson is cancelled in the same transaction, and its time counts as free. */
   replaces?: string;
+  /** A practical test although something is still open. Only on the instructor's own yes to the list he was shown. */
+  allowGaps?: boolean;
 }): Promise<BookResult> {
   const db = await getDb();
   const st = settingsOf(b);
+  if (input.kind === "external_test") {
+    const gaps = await testGaps(b, input.student, input.dateISO, (input.now ?? nowIn(b)).toISODate()!);
+    const hard = gaps.filter((g) => HARD.has(g.code));
+    if (hard.length) return { ok: false, reason: "blocked", message: hard.map((g) => g.instructor).join("\n"), blockers: hard, forStudent: studentWhy(hard) };
+    if (gaps.length && !input.allowGaps) return { ok: false, reason: "gaps", message: gaps.map((g) => g.instructor).join("\n"), blockers: gaps, forStudent: "" };
+  }
   const start = DateTime.fromISO(`${input.dateISO}T${input.time}`, { zone: b.timezone });
   const end = start.plus({ minutes: unitsToMinutes(b, input.units) });
   return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${b.id}))`);
+    if (input.kind !== "external_test") {
+      // The student's row as it is now, not as the caller read it.
+      const [cur] = await tx.select().from(schema.students).where(and(eq(schema.students.id, input.student.id), eq(schema.students.businessId, b.id))).limit(1);
+      if (!cur) return { ok: false as const, reason: "rules" as const, message: "התלמיד לא נמצא" };
+      const may = await clearedToStart(b, cur, input.dateISO, tx);
+      if (!may.ok) return { ok: false as const, reason: "blocked" as const, message: may.forInstructor, blockers: may.blockers, forStudent: may.forStudent };
+    }
     // Read inside the same transaction: the embedded database serializes transactions.
     const busy = await busyBetween(b, start.startOf("day").toJSDate(), start.endOf("day").toJSDate(), input.replaces, tx);
     const clash = busy.some((x) => start.toMillis() < x.e && end.toMillis() > x.s);
@@ -275,7 +331,9 @@ export function lessonCost(l: Lesson, now = Date.now()) {
 export const lessonHappened = (l: Lesson, now = Date.now()) =>
   l.status === "completed" || (l.status === "booked" && l.endAt.getTime() <= now);
 
-export type Balance = { charged: number; paid: number; balance: number; units: number; lessons: number; lastPaymentAt: Date | null; oldestUnpaidAt: Date | null };
+export type Balance = { charged: number; paid: number; balance: number; units: number; lessons: number;
+  /** Given lessons the instructor confirmed (units, how many), those still waiting for him, and the debt counted from confirmed ones only. */
+  confirmedUnits: number; confirmedLessons: number; waitingLessons: number; confirmedBalance: number; lastPaymentAt: Date | null; oldestUnpaidAt: Date | null };
 /** Recomputed from the records every time, never stored as a running total. */
 export async function balanceOf(studentId: string): Promise<Balance> {
   const db = await getDb();
@@ -285,6 +343,8 @@ export async function balanceOf(studentId: string): Promise<Balance> {
   const charged = ls.reduce((a, l) => a + lessonCost(l, now), 0);
   const paid = ps.reduce((a, p) => a + p.amount, 0);
   const given = ls.filter((l) => l.kind === "lesson" && lessonHappened(l, now));
+  const sure = given.filter((l) => l.confirmedAt);
+  const unsure = ls.filter((l) => lessonHappened(l, now) && !l.confirmedAt).reduce((a, l) => a + lessonCost(l, now), 0);
   // oldest charge not covered by payments (FIFO)
   let covered = paid, oldestUnpaidAt: Date | null = null;
   for (const l of ls) {
@@ -295,12 +355,16 @@ export async function balanceOf(studentId: string): Promise<Balance> {
   }
   return {
     charged, paid, balance: charged - paid, units: given.reduce((a, l) => a + l.units, 0) / 100, lessons: given.length,
+    confirmedUnits: sure.reduce((a, l) => a + l.units, 0) / 100, confirmedLessons: sure.length, waitingLessons: given.length - sure.length, confirmedBalance: charged - unsure - paid,
     lastPaymentAt: ps.at(-1)?.paidAt ?? null, oldestUnpaidAt,
   };
 }
 
-/** Lessons counted toward the 28-lesson minimum: given lessons in units, plus lessons taken with a previous instructor. */
-export const lessonsTowardTest = (s: Student, bal: Balance) => s.priorLessons + bal.units;
+/**
+ * Lessons counted toward the 28-lesson minimum: lessons the instructor confirmed, plus those he entered from a previous one.
+ * The school declares this number to the ministry, so a lesson nobody confirmed is never in it.
+ */
+export const lessonsTowardTest = (s: Student, bal: Balance, st: DrivingSettings) => s.priorLessons + (st.longLessonCounts === "one" ? bal.confirmedLessons : bal.confirmedUnits);
 
 export async function studentsOf(businessId: string) {
   const db = await getDb();

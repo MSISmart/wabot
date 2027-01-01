@@ -669,7 +669,7 @@ async function nextLessons(c: Ctx, s: Student) {
 }
 async function lessonCount(c: Ctx, s: Student) {
   const bal = await balanceOf(s.id);
-  const total = lessonsTowardTest(s, bal);
+  const total = lessonsTowardTest(s, bal, c.st);
   const need = c.st.minLessonsForTest;
   return c.text(`עשית ${total} שיעורים${s.priorLessons ? ` (כולל ${s.priorLessons} אצל מורה קודם)` : ""}.\n${total >= need ? `עברת את המינימום של ${need} שיעורים ✅ המורה יחליט מתי מוכנים לטסט.` : `עד המינימום לטסט (${need}) נשארו ${need - total}.`}`);
 }

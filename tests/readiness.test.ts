@@ -1,8 +1,8 @@
 import { describe, it, expect } from "vitest";
 import { addMonths, lessonBlockers, parseBirthDate, studentWhy, testBlockers, type Facts, type Rules } from "@/driving/readiness";
 
-const rules: Rules = { minLessons: 28, requireInternalTest: true, theoryBeforeLessons: false };
-const ok: Facts = { birthDate: "2009-01-15", medicalSeenAt: "2026-12-01", medicalDate: "2026-11-20", theoryDate: "2026-12-10", schoolRegisteredAt: "2026-12-12", confirmedUnits: 28, internalTestPassedAt: "2027-02-01", feePaidAt: "2027-01-20" };
+const rules: Rules = { minLessons: 28, requireInternalTest: true, theoryBeforeLessons: false, termsVersion: null };
+const ok: Facts = { approved: true, licensed: false, termsVersion: "", hadLesson: false, birthDate: "2009-01-15", medicalSeenAt: "2026-12-01", medicalDate: "2026-11-20", theoryDate: "2026-12-10", schoolRegisteredAt: "2026-12-12", confirmedUnits: 28, internalTestPassedAt: "2027-02-01", feePaidAt: "2027-01-20" };
 const codes = (bs: { code: string }[]) => bs.map((b) => b.code);
 
 describe("before a lesson", () => {
@@ -74,4 +74,19 @@ describe("what the student hears", () => {
     expect(why.includes("20.2.2027")).toBe(true);
     expect(/אושרת|מאושר/.test(why)).toBe(false);
   });
+});
+
+describe("approval and terms", () => {
+  const withTerms = { ...rules, termsVersion: "v2" };
+  it("a student the instructor didn't approve has no lessons, whatever else is in place", () => {
+    expect(codes(lessonBlockers({ ...ok, approved: false }, "2027-03-01", rules))).toEqual(["not_approved"]);
+    expect(codes(testBlockers({ ...ok, approved: false }, "2027-03-01", rules))).toEqual(["not_approved"]);
+  });
+  it("terms are accepted before the first lesson, in the version that is valid now", () => {
+    expect(codes(lessonBlockers(ok, "2027-03-01", withTerms))).toEqual(["terms_missing"]);
+    expect(codes(lessonBlockers({ ...ok, termsVersion: "v1" }, "2027-03-01", withTerms))).toEqual(["terms_missing"]);
+    expect(lessonBlockers({ ...ok, termsVersion: "v2" }, "2027-03-01", withTerms)).toEqual([]);
+  });
+  it("new terms don't stop someone in the middle of learning", () => expect(lessonBlockers({ ...ok, hadLesson: true }, "2027-03-01", withTerms)).toEqual([]));
+  it("someone who already has a licence is not a learner", () => expect(lessonBlockers({ ...ok, licensed: true, medicalSeenAt: null, birthDate: null }, "2027-03-01", rules)).toEqual([]));
 });

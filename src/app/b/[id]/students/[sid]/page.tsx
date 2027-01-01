@@ -22,7 +22,7 @@ export default async function StudentPage({ params, searchParams }: { params: Pr
   const bal = await balanceOf(s.id);
   const lessons = await db.select().from(schema.lessons).where(eq(schema.lessons.studentId, s.id)).orderBy(desc(schema.lessons.startAt));
   const payments = await db.select().from(schema.payments).where(eq(schema.payments.studentId, s.id)).orderBy(desc(schema.payments.paidAt));
-  const done = lessonsTowardTest(s, bal);
+  const done = lessonsTowardTest(s, bal, cfg);
   const here = `/b/${id}/students/${sid}`;
   const now = Date.now();
   const media = [[s.idMediaUrl, "תעודת זהות"], [s.sms1MediaUrl, "SMS ראשון"], [s.sms2MediaUrl, "SMS שני"]].filter(([u]) => u) as [string, string][];

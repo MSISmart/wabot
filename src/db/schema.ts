@@ -179,6 +179,18 @@ export const students = pgTable("students", {
   welcomedAt: ts("welcomed_at"),
   lastPaymentReminderAt: ts("last_payment_reminder_at"),
   testDate: text("test_date"),
+  // The path to the licence. Each mark is the instructor's own (a picture or the student's word never sets one), except
+  // birthDate, which the student gives, and the terms, which the student accepts. Dates are local "YYYY-MM-DD".
+  birthDate: text("birth_date"),
+  medicalSeenAt: ts("medical_seen_at"),       // he saw the ministry's second SMS ("may begin practical lessons") and it is this student's
+  medicalDate: text("medical_date"),          // when the eye test / declaration were done, if known: valid 5 years
+  termsVersion: text("terms_version").notNull().default(""),
+  termsAcceptedAt: ts("terms_accepted_at"),
+  theoryDate: text("theory_date"),
+  schoolRegisteredAt: ts("school_registered_at"), // registered in the ministry's "ברוש" system
+  internalTestPassedAt: ts("internal_test_passed_at"),
+  feePaidAt: ts("fee_paid_at"),               // for the next practical test; cleared after a failed one
+  topics: jsonb("topics").$type<string[]>().notNull().default([]),
   createdAt: created(),
 }, (t) => [uniqueIndex("students_biz_phone").on(t.businessId, t.phone)]);
 
@@ -200,6 +212,7 @@ export const lessons = pgTable("lessons", {
   cancelledAt: ts("cancelled_at"),
   cancelledBy: text("cancelled_by"),
   reminderSentAt: ts("reminder_sent_at"),
+  confirmedAt: ts("confirmed_at"), // the instructor said it took place. Only confirmed lessons count toward the minimum
   createdAt: created(),
 }, (t) => [index("lessons_biz_start").on(t.businessId, t.startAt), index("lessons_student").on(t.studentId)]);
 

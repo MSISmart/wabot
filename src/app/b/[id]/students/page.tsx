@@ -65,7 +65,7 @@ export default async function Students({ params, searchParams }: { params: Promi
             </thead>
             <tbody>
               {rest.map(({ s, bal, next: nx }) => {
-                const done = lessonsTowardTest(s, bal);
+                const done = lessonsTowardTest(s, bal, cfg);
                 return (
                   <tr key={s.id} className="border-b border-line last:border-0 hover:bg-paper">
                     <td className="px-4 py-2.5"><Link href={`/b/${id}/students/${s.id}`} className="font-medium text-bottle hover:underline">{fullName(s) || "ללא שם"}</Link></td>

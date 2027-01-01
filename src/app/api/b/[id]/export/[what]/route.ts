@@ -1,7 +1,7 @@
 import { DateTime } from "luxon";
 import { asc, desc, eq } from "drizzle-orm";
 import { getDb, schema } from "@/db";
-import { balanceOf, fullName, lessonsTowardTest } from "@/driving/core";
+import { balanceOf, fullName, lessonsTowardTest, settingsOf } from "@/driving/core";
 import { STATUS_HE } from "@/driving/view";
 import { apiBusiness } from "@/lib/auth";
 
@@ -21,7 +21,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     rows = [["שם פרטי", "שם משפחה", "טלפון", "רחוב", "מספר", "עיר", "רכב", "סטטוס", "שיעורים", "יתרה", "שולם", "נרשם"]];
     for (const s of list) {
       const b = await balanceOf(s.id);
-      rows.push([s.firstName, s.lastName, s.phone, s.street, s.houseNumber, s.city, s.gear === "auto" ? "אוטומט" : s.gear === "manual" ? "ידני" : "", STATUS_HE[s.status][0], lessonsTowardTest(s, b), b.balance, b.paid, DateTime.fromJSDate(s.createdAt, { zone: tz }).toFormat("dd/MM/yyyy")]);
+      rows.push([s.firstName, s.lastName, s.phone, s.street, s.houseNumber, s.city, s.gear === "auto" ? "אוטומט" : s.gear === "manual" ? "ידני" : "", STATUS_HE[s.status][0], lessonsTowardTest(s, b, settingsOf(access.business)), b.balance, b.paid, DateTime.fromJSDate(s.createdAt, { zone: tz }).toFormat("dd/MM/yyyy")]);
     }
   } else if (what === "payments") {
     const list = await db.select({ p: schema.payments, s: schema.students }).from(schema.payments).innerJoin(schema.students, eq(schema.students.id, schema.payments.studentId)).where(eq(schema.payments.businessId, id)).orderBy(desc(schema.payments.paidAt));

@@ -15,5 +15,9 @@ export const migrations: { name: string; sql: string }[] = [
   {
     "name": "0003_fast_moondragon.sql",
     "sql": "CREATE TABLE \"sim_media\" (\n\t\"id\" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,\n\t\"business_id\" uuid NOT NULL,\n\t\"mime\" text NOT NULL,\n\t\"data\" text NOT NULL,\n\t\"created_at\" timestamp with time zone DEFAULT now() NOT NULL\n);\n\nALTER TABLE \"sim_media\" ADD CONSTRAINT \"sim_media_business_id_businesses_id_fk\" FOREIGN KEY (\"business_id\") REFERENCES \"public\".\"businesses\"(\"id\") ON DELETE cascade ON UPDATE no action;"
+  },
+  {
+    "name": "0004_mushy_dexter_bennett.sql",
+    "sql": "ALTER TABLE \"lessons\" ADD COLUMN \"confirmed_at\" timestamp with time zone;\nALTER TABLE \"students\" ADD COLUMN \"birth_date\" text;\nALTER TABLE \"students\" ADD COLUMN \"medical_seen_at\" timestamp with time zone;\nALTER TABLE \"students\" ADD COLUMN \"medical_date\" text;\nALTER TABLE \"students\" ADD COLUMN \"terms_version\" text DEFAULT '' NOT NULL;\nALTER TABLE \"students\" ADD COLUMN \"terms_accepted_at\" timestamp with time zone;\nALTER TABLE \"students\" ADD COLUMN \"theory_date\" text;\nALTER TABLE \"students\" ADD COLUMN \"school_registered_at\" timestamp with time zone;\nALTER TABLE \"students\" ADD COLUMN \"internal_test_passed_at\" timestamp with time zone;\nALTER TABLE \"students\" ADD COLUMN \"fee_paid_at\" timestamp with time zone;\nALTER TABLE \"students\" ADD COLUMN \"topics\" jsonb DEFAULT '[]'::jsonb NOT NULL;"
   }
 ];

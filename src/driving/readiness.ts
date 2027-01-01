@@ -14,21 +14,28 @@ export const TEST_AGE_MONTHS = 16 * 12 + 9;
 export const VALID_YEARS = 5;
 
 export type Facts = {
+  /** The instructor accepted this student. */
+  approved: boolean;
+  /** Already passed the test: these rules are about learners only. */
+  licensed: boolean;
   birthDate: string | null;
   /** The instructor saw, with his own eyes, the ministry message that the medical process is complete. Never set by a picture. */
-  medicalSeenAt: string | null;
+  medicalSeenAt: string | Date | null;
   /** When the declaration / eye test were done, if known. Unknown = not checked, and said so. */
   medicalDate: string | null;
   theoryDate: string | null;
-  schoolRegisteredAt: string | null;
+  /** Version of the instructor's terms the student accepted ("" = none), and whether they already had a lesson here. */
+  termsVersion: string;
+  hadLesson: boolean;
+  schoolRegisteredAt: string | Date | null;
   /** Lessons the instructor confirmed as given, in units (a lesson = 1), prior lessons he entered included. */
   confirmedUnits: number;
-  internalTestPassedAt: string | null;
-  feePaidAt: string | null;
+  internalTestPassedAt: string | Date | null;
+  feePaidAt: string | Date | null;
 };
-export type Rules = { minLessons: number; requireInternalTest: boolean; theoryBeforeLessons: boolean };
-export type Code = "birth_missing" | "too_young" | "medical_missing" | "medical_expired" | "theory_missing" | "theory_expired"
-  | "not_registered" | "lessons" | "internal_test" | "fee";
+export type Rules = { minLessons: number; requireInternalTest: boolean; theoryBeforeLessons: boolean; /** null = this instructor has no terms */ termsVersion: string | null };
+export type Code = "not_approved" | "terms_missing" | "birth_missing" | "too_young" | "medical_missing" | "medical_expired" | "theory_missing" | "theory_expired"
+  | "instructor_docs" | "not_registered" | "lessons" | "internal_test" | "fee";
 export type Blocker = { code: Code; instructor: string; from?: string };
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -71,6 +78,8 @@ export function parseBirthDate(text: string, todayISO: string): string | null {
 
 /** What stops a practical lesson on this date. Empty = allowed. There is no override: the instructor fixes the fact, not the rule. */
 export function lessonBlockers(f: Facts, onISO: string, r: Rules): Blocker[] {
+  if (!f.approved) return [{ code: "not_approved", instructor: "עוד לא אישרת אותו" }];
+  if (f.licensed) return [];
   const out: Blocker[] = [];
   if (!validDate(f.birthDate)) out.push({ code: "birth_missing", instructor: "חסר תאריך לידה" });
   else {
@@ -80,6 +89,8 @@ export function lessonBlockers(f: Facts, onISO: string, r: Rules): Blocker[] {
   if (!f.medicalSeenAt) out.push({ code: "medical_missing", instructor: "לא סומן שראית את אישור משרד התחבורה להתחיל שיעורים" });
   if (validDate(f.medicalDate) && expired(f.medicalDate, onISO)) out.push({ code: "medical_expired", instructor: `האישור הרפואי מ-${showDate(f.medicalDate)} כבר לא בתוקף (5 שנים)` });
   if (r.theoryBeforeLessons) out.push(...theory(f, onISO));
+  // Terms are agreed before the first lesson. Changing them later doesn't stop someone who is already learning.
+  if (r.termsVersion && !f.hadLesson && f.termsVersion !== r.termsVersion) out.push({ code: "terms_missing", instructor: "עוד לא אישר את התנאים שלך" });
   return out;
 }
 
@@ -90,7 +101,8 @@ function theory(f: Facts, onISO: string): Blocker[] {
 
 /** What is still missing before a practical test on this date. The list goes to the instructor, who decides; it never says "ready" to a student. */
 export function testBlockers(f: Facts, onISO: string, r: Rules): Blocker[] {
-  const out = lessonBlockers(f, onISO, { ...r, theoryBeforeLessons: true }).filter((b) => b.code !== "too_young");
+  if (!f.approved || f.licensed) return lessonBlockers(f, onISO, r);
+  const out = lessonBlockers(f, onISO, { ...r, theoryBeforeLessons: true, termsVersion: null }).filter((b) => b.code !== "too_young");
   if (validDate(f.birthDate)) {
     const from = addMonths(f.birthDate, TEST_AGE_MONTHS);
     if (onISO < from) out.push({ code: "too_young", instructor: `מגיע לגיל 16 ו-9 חודשים רק ב-${showDate(from)}`, from });
@@ -102,14 +114,26 @@ export function testBlockers(f: Facts, onISO: string, r: Rules): Blocker[] {
   return out;
 }
 
+/** The instructor's licence, car licence and insurance must each have more than 14 days left, or the school can't book a test. */
+export function expiringDocs(e: { licence: string; car: string; insurance: string }, onISO: string, days = 14): { what: string; until: string }[] {
+  const limit = new Date(Date.parse(`${onISO}T00:00Z`) + days * 864e5).toISOString().slice(0, 10);
+  return ([["רישיון הנהיגה שלך", e.licence], ["רישיון הרכב", e.car], ["ביטוח הרכב", e.insurance]] as const)
+    .filter(([, d]) => validDate(d) && d <= limit).map(([what, until]) => ({ what, until }));
+}
+
+/** A test may be booked with something still open only by the instructor, and never with one of these. */
+export const HARD: ReadonlySet<Code> = new Set(["not_approved", "birth_missing", "too_young", "medical_missing", "medical_expired"]);
+
 /** What the student hears. Only what they can do about it, and never that anyone approved them. */
 export function studentWhy(bs: Blocker[]): string {
   const has = (c: Code) => bs.find((b) => b.code === c);
   const young = has("too_young");
+  if (has("not_approved")) return "עוד אי אפשר לקבוע שיעור, הפרטים שלך אצל המורה לאישור ⏳";
   if (has("birth_missing")) return "לפני שקובעים שיעור אני צריך את תאריך הלידה שלך. מה הוא?";
   if (young?.from) return `לפי החוק אפשר להתחיל שיעורים רק מגיל 16 וחצי, אז אצלך זה מ-${showDate(young.from)}.`;
   if (has("medical_expired")) return "האישור הרפואי שלך כבר לא בתוקף, וצריך לחדש אותו לפני השיעור. המורה יודע, ואפשר לשאול אותו.";
   if (has("medical_missing")) return "לפני השיעור הראשון המורה צריך לראות את ה-SMS ממשרד התחבורה שמאשר להתחיל ללמוד. הוא עוד לא סימן שראה אותו, אז עוד אי אפשר לקבוע.";
   if (has("theory_missing") || has("theory_expired")) return "המורה מבקש לעבור תאוריה לפני השיעור הראשון. כשתעבור, כתוב לי ואעדכן אותו.";
+  if (has("terms_missing")) return "לפני השיעור הראשון צריך לקרוא את התנאים של המורה ולאשר אותם.";
   return "";
 }

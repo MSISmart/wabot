@@ -310,7 +310,7 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
     case "student": {
       const bal = await balanceOf(s.id);
       const next = await db.select().from(schema.lessons).where(and(eq(schema.lessons.studentId, s.id), eq(schema.lessons.status, "booked"), gte(schema.lessons.startAt, new Date()))).orderBy(schema.lessons.startAt).limit(1);
-      const total = lessonsTowardTest(s, bal);
+      const total = lessonsTowardTest(s, bal, st);
       const statusHe = { registering: "באמצע הרשמה", pending_approval: "ממתין לאישור", active: "פעיל", rejected: "נדחה", passed: "עבר טסט", inactive: "לא פעיל" }[s.status];
       return c.text(`📋 ${fullName(s)} · ${s.phone}\nסטטוס: ${statusHe}\n${s.street} ${s.houseNumber}, ${s.city} · ${s.gear === "auto" ? "אוטומט" : s.gear === "manual" ? "ידני" : ""}\nשיעורים: ${total}${s.priorLessons ? ` (כולל ${s.priorLessons} ממורה קודם)` : ""}, עד ${st.minLessonsForTest}: ${Math.max(0, st.minLessonsForTest - total)}\nיתרה: ${nis(bal.balance)} (שולם ${nis(bal.paid)})\nשיעור הבא: ${next[0] ? c.fmtLesson(next[0]) : "אין"}${s.idNumberEnc ? `\nת״ז: ${decryptId(s.idNumberEnc)}` : ""}`);
     }
