@@ -81,7 +81,8 @@ export function parseTime(text: string): string | null {
   const min = m[2] ? +m[2] : /^\s*וחצי/.test(after) ? 30 : /^\s*ורבע/.test(after) ? 15 : 0;
   if (h > 23 || min > 59) return null;
   // "ב-5" to a business means 17:00, not 05:00. Mornings are written as 8, 9, 10…
-  if (h >= 1 && h <= 7 && !/בבוקר|לפנות בוקר|(^|\s)am($|\s)/i.test(t)) h += 12;
+  // "07:40" with a leading zero is always the morning.
+  if (h >= 1 && h <= 7 && !m[1].startsWith("0") && !/בבוקר|לפנות בוקר|(^|\s)am($|\s)/i.test(t)) h += 12;
   if (h >= 1 && h <= 11 && /(^|\d|\s)pm($|\s)|בלילה/i.test(t)) h += 12;
   return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
 }

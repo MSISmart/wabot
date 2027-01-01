@@ -10,7 +10,7 @@ import type { Ctx } from "./bot";
 import { calendarChat } from "./calendar";
 import { balanceOf, bookLesson, clearedToStart, fullName, lessonPrice, lessonsBetween, lessonsTowardTest, normPhone, settingsOf, studentsOf, testGaps } from "./core";
 import { approvedMessage, kindLabel, passedText, sawQuestion, testDayText } from "./messages";
-import { messageStudent } from "./notify";
+import { messageStudent, sentNote } from "./notify";
 import { weeklyInstructor } from "./weekly/instructor";
 import { slotFreed } from "./weekly/week";
 import { DAY_WORD, matchByName, norm, normCommand, parseTimes, parseAmount, parseDate, parseMethod, parseRange, parseUnits } from "./parse";
@@ -67,20 +67,20 @@ function describe(c: Ctx, cmd: InstructorCmd, s?: Student): string | null {
     case "unblock": return `להסיר את החסימות ב${day(cmd.date) || "היום"}?`;
     case "book": return isISODate(cmd.date) && isHHMM(cmd.time) ? `לקבוע ל${name} שיעור ב${day(cmd.date)} בשעה ${cmd.time}${cmd.units && cmd.units !== 100 ? ` (${cmd.units / 100} יחידות)` : ""}?` : null;
     case "cancel": return `לבטל ל${name} את השיעור${isISODate(cmd.date) ? ` ב${day(cmd.date)}` : " הקרוב"}?`;
-    case "no_show": return `לסמן ש${name} לא הגיע לשיעור האחרון?`;
+    case "no_show": return `לסמן ש${name} לא הגיע/ה לשיעור האחרון?`;
     case "payment": return cmd.amount ? `לרשום תשלום של ${nis(cmd.amount)} מ${name}${cmd.method ? ` (${cmd.method})` : ""}?` : null;
     case "message": return cmd.text ? `לשלוח ל${name}:\n"${cmd.text}"` : null;
     case "price": return cmd.amount ? `לשנות את המחיר ל-${nis(cmd.amount)} ליחידה?` : null;
     case "passed": return `לסמן ש${name} עבר/ה את הטסט המעשי ולשלוח ברכה?${early(s)}`;
     case "failed": return `לסמן ש${name} נכשל/ה בטסט? לא אשלח הודעה. האגרה תסומן כלא שולמה, כי כל טסט דורש אגרה חדשה.${early(s)}`;
-    case "theory": return `לסמן ש${name} עבר תאוריה ב-${showDate(parsePastDate(cmd.raw ?? "", c.now.toISODate()!) ?? c.now.toISODate()!)}?`;
-    case "registered": return `לסמן ש${name} רשום בברוש?`;
-    case "internal_passed": return `לסמן ש${name} עבר טסט פנימי?`;
-    case "fee_paid": return `לסמן ש${name} שילם את אגרת הטסט למשרד התחבורה?`;
+    case "theory": return `לסמן ש${name} עבר/ה תאוריה ב-${showDate(parsePastDate(cmd.raw ?? "", c.now.toISODate()!) ?? c.now.toISODate()!)}?`;
+    case "registered": return `לסמן ש${name} רשום/ה בברוש?`;
+    case "internal_passed": return `לסמן ש${name} עבר/ה טסט פנימי?`;
+    case "fee_paid": return `לסמן ש${name} שילם/ה את אגרת הטסט למשרד התחבורה?`;
     case "prior": return cmd.amount !== null ? `לרשום ל${name} ${cmd.amount} שיעורים ממורה קודם?` : null;
     case "birth": { const d = parseBirthDate(cmd.raw ?? "", c.now.toISODate()!); return d ? `לרשום ל${name} תאריך לידה ${showDate(d)}?` : null; }
     case "test": case "internal_test": return isISODate(cmd.date) && isHHMM(cmd.time) ? `לקבוע ל${name} ${cmd.command === "test" ? "טסט" : "טסט פנימי"} ב${day(cmd.date)} בשעה ${cmd.time}?` : null;
-    case "topic": return cmd.text ? `לסמן ש${name} למד ${cmd.text}?` : null;
+    case "topic": return cmd.text ? `לסמן ש${name} למד/ה ${cmd.text}?` : null;
     case "lessons_ok": return "לסמן שכל השיעורים שהסתיימו היום התקיימו?";
     case "pause": return "להשהות את הבוט? תלמידים לא יקבלו תשובות אוטומטיות.";
     case "resume": return "להפעיל את הבוט מחדש?";
@@ -198,6 +198,7 @@ export async function handleInstructor(c: Ctx, inbs: Inbound[]) {
   const db = await getDb();
   const people = await studentsOf(c.b.id);
 
+  if (reply === "seen") return; // his tap is all that was needed
   if (reply?.startsWith("charge:")) return chargeDecision(c, reply);
   const own = (id?: string) => people.find((x) => x.id === id);
   if (reply?.startsWith("saw:") || reply?.startsWith("unsaw:")) {
@@ -282,6 +283,8 @@ export async function handleInstructor(c: Ctx, inbs: Inbound[]) {
     cmd.date = cmd.date ?? parseDate(rest, c.now);
     // parseTimes leaves dates, lengths and amounts alone, so "12/2/2027" or "40 דקות" is never read as an hour
     cmd.time = cmd.time ?? parseTimes(rest.replace(/אחרי הצהריים|אחר הצהריים/g, "")).time;
+    // Driving tests are held in the daytime: "טסט ב-7:40" is the morning, unlike a lesson "ב-7".
+    if (/^1[89]:/.test(cmd.time ?? "") && ["test", "internal_test"].includes(cmd.command) && !/1[89]|ערב/.test(rest)) cmd.time = `0${+cmd.time!.slice(0, 2) - 12}${cmd.time!.slice(2)}`;
     cmd.units = cmd.units ?? parseUnits(rest);
   }
   if (matches.length > 1) {
@@ -312,11 +315,11 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
     case "theory": {
       const today = c.now.toISODate()!;
       const date = parsePastDate(cmd.raw ?? "", today);
-      return mark(c, s, { theoryDate: date ?? today }, `${fullName(s)} עבר תאוריה ב-${showDate(date ?? today)}`, date ? "" : `רשמתי את התאריך של היום. אם זה היה ביום אחר כתוב: ${s.firstName} עבר תאוריה 3.11.${today.slice(0, 4)}`);
+      return mark(c, s, { theoryDate: date ?? today }, `${fullName(s)}: תאוריה עברה ב-${showDate(date ?? today)}`, date ? "" : `רשמתי את התאריך של היום. אם זה היה ביום אחר כתוב: ${s.firstName} עבר תאוריה 3.11.${today.slice(0, 4)}`);
     }
-    case "registered": return mark(c, s, { schoolRegisteredAt: new Date() }, `${fullName(s)} רשום בברוש`);
-    case "internal_passed": return mark(c, s, { internalTestPassedAt: new Date() }, `${fullName(s)} עבר טסט פנימי`);
-    case "fee_paid": return mark(c, s, { feePaidAt: new Date() }, `${fullName(s)} שילם את אגרת הטסט`);
+    case "registered": return mark(c, s, { schoolRegisteredAt: new Date() }, `${fullName(s)}: רישום בברוש`);
+    case "internal_passed": return mark(c, s, { internalTestPassedAt: new Date() }, `${fullName(s)}: טסט פנימי עבר`);
+    case "fee_paid": return mark(c, s, { feePaidAt: new Date() }, `${fullName(s)}: אגרת הטסט שולמה`);
     case "prior": {
       if (cmd.amount === null || cmd.amount > 200) return c.text(`כמה שיעורים? למשל: שיעורים קודמים ל${s.firstName} 12`);
       return mark(c, s, { priorLessons: cmd.amount }, `${fullName(s)}: ${cmd.amount} שיעורים ממורה קודם`, "הם נספרים למינימום, אז חשוב שיהיה לך רישום מהמורה הקודם.");
@@ -333,14 +336,14 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
       if (!topic) return c.text(st.topics.length ? `לא מצאתי נושא כזה. הנושאים שלך: ${st.topics.join(", ")}` : "עוד אין רשימת נושאים. אפשר לכתוב אותה בהגדרות.");
       if (s.topics.includes(topic)) return c.text(`${topic} כבר מסומן אצל ${fullName(s)}.`);
       const done = [...s.topics, topic];
-      return mark(c, s, { topics: done }, `${fullName(s)} למד ${topic}`, `${done.filter((x) => st.topics.includes(x)).length} מתוך ${st.topics.length} נושאים.`);
+      return mark(c, s, { topics: done }, `${fullName(s)}: סומן הנושא "${topic}"`, `${done.filter((x) => st.topics.includes(x)).length} מתוך ${st.topics.length} נושאים.`);
     }
     case "missing": {
       const today = c.now.toISODate()!;
       const day = s.testDate && s.testDate >= today ? s.testDate : today;
       const start = await clearedToStart(c.b, s, day);
       const gaps = await testGaps(c.b, s, day, today);
-      if (s.status === "passed") return c.text(`${fullName(s)} כבר עבר טסט.`);
+      if (s.status === "passed") return c.text(`אצל ${fullName(s)} כבר סומן שהטסט עבר.`);
       const head = start.ok ? "אפשר לקבוע שיעורים ✅" : `⛔ עוד אסור לקבוע שיעור:\n${start.blockers.map((x) => `• ${x.instructor}`).join("\n")}`;
       const seen = new Set(start.ok ? [] : start.blockers.map((x) => x.code));
       const rest = gaps.filter((g) => !seen.has(g.code));
@@ -358,11 +361,11 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
       if (real) changes.push(await change("students", s.id, { testDate: cmd.date }));
       const when = `${DAY_WORD(cmd.date, tz)} בשעה ${cmd.time}`;
       await remember(c.b, { label: `${label} ל${fullName(s)}, ${when}`, sid: s.id, changes, tell: `ה${label} ב${when} לא קבוע ביומן. אם יש שאלה, המורה יענה.` });
-      await messageStudent(c.b, s, real ? `היי ${s.firstName}, ${testDayText(when)}` : `היי ${s.firstName}, נקבע לך טסט פנימי 📅 ${when}.`, { name: st.templates.studentNotice, params: [s.firstName, `נקבע לך ${label} ב${when}`] });
-      return c.text(`נקבע ${label} ✅ ${fullName(s)}, ${when}. שלחתי הודעה.${real ? "\nזה רק ביומן שלנו. ההזמנה עצמה נעשית בברוש." : ""}`);
+      const ok = await messageStudent(c.b, s, real ? `היי ${s.firstName}, ${testDayText(when)}` : `היי ${s.firstName}, נקבע לך טסט פנימי 📅 ${when}.`, { name: st.templates.studentNotice, params: [s.firstName, `נקבע לך ${label} ב${when}`] });
+      return c.text(`נקבע ${label} ✅ ${fullName(s)}, ${when}. ${sentNote(ok)}${real ? "\nזה רק ביומן שלנו. ההזמנה עצמה נעשית בברוש." : ""}`);
     }
     case "failed": {
-      const label = `${fullName(s)} נכשל בטסט`;
+      const label = `${fullName(s)}: הטסט לא עבר`;
       const changes = [await change("students", s.id, { testDate: null, feePaidAt: null })];
       await remember(c.b, { label, sid: s.id, changes });
       return c.text(`נרשם: ${label}. לא שלחתי הודעה.\nלטסט הבא צריך לשלם אגרה חדשה ולהגיש אותו שוב.`);
@@ -385,9 +388,9 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
         idStatus: s.idStatus === "pending" ? "missing" : s.idStatus, sms1Status: s.sms1Status === "pending" ? "missing" : s.sms1Status,
         sms2Status: s.sms2Status === "pending" ? "missing" : s.sms2Status, idMediaUrl: null, sms1MediaUrl: null, sms2MediaUrl: null, idNumberEnc: null, idLast4: "",
       }).where(eq(schema.students.id, s.id));
-      await messageStudent(c.b, s, `היי ${s.firstName}, המורה עבר על הפרטים ועוד אי אפשר להתחיל.${reason ? `\nהסיבה: ${reason}` : ""}\nאפשר לשלוח שוב את המסמכים כאן, ואעביר אותם לאישור.`,
+      const ok = await messageStudent(c.b, s, `היי ${s.firstName}, המורה עבר על הפרטים ועוד אי אפשר להתחיל.${reason ? `\nהסיבה: ${reason}` : ""}\nאפשר לשלוח שוב את המסמכים כאן, ואעביר אותם לאישור.`,
         { name: st.templates.studentNotice, params: [s.firstName, `ההרשמה לא אושרה${reason ? `: ${reason}` : ""}`] });
-      return c.text(`${fullName(s)} נדחה. שלחתי הודעה${reason ? " עם הסיבה" : ""}.`);
+      return c.text(`${fullName(s)} נדחה. ${sentNote(ok)}`);
     }
 
     case "schedule": {
@@ -400,7 +403,7 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
       const byDay = new Map<string, string[]>();
       for (const { l, s: stu } of rows) {
         const d = DateTime.fromJSDate(l.startAt, { zone: tz });
-        const line = `${d.toFormat("HH:mm")}–${DateTime.fromJSDate(l.endAt, { zone: tz }).toFormat("HH:mm")} ${fullName(stu)}${l.units !== 100 ? ` (${l.units / 100})` : ""}${l.status === "no_show" ? " ❌ לא הגיע" : ""}${l.pickup ? ` 📍${l.pickup}` : ""}`;
+        const line = `${d.toFormat("HH:mm")}–${DateTime.fromJSDate(l.endAt, { zone: tz }).toFormat("HH:mm")} ${fullName(stu)}${kindLabel(l) ? ` (${kindLabel(l)})` : l.units !== 100 ? ` (${l.units / 100})` : ""}${l.status === "no_show" ? " ❌ לא הגיע" : ""}${l.pickup ? ` 📍${l.pickup}` : ""}`;
         byDay.set(d.toISODate()!, [...(byDay.get(d.toISODate()!) ?? []), line]);
       }
       for (const bl of blocks) {
@@ -439,8 +442,8 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
       }
       if (!r.ok) return c.text(`${cmd.time} ב${DAY_WORD(cmd.date, tz)} תפוס.`);
       await remember(c.b, { label: `שיעור ל${fullName(s)}, ${c.fmtLesson(r.lesson)}`, sid: s.id, changes: [{ table: "lessons", id: r.lesson.id, before: null, after: { status: "booked" } }], tell: `השיעור ב${c.fmtLesson(r.lesson)} בוטל.` });
-      await messageStudent(c.b, s, `היי ${s.firstName}, המורה קבע לך שיעור 📅 ${DAY_WORD(cmd.date, tz)} בשעה ${cmd.time}.`, { name: st.templates.studentNotice, params: [s.firstName, `נקבע לך שיעור ב${DAY_WORD(cmd.date, tz)} בשעה ${cmd.time}`] });
-      return c.text(`נקבע ✅ ${fullName(s)}, ${c.fmtLesson(r.lesson)}. שלחתי הודעה.`);
+      const ok = await messageStudent(c.b, s, `היי ${s.firstName}, המורה קבע לך שיעור 📅 ${DAY_WORD(cmd.date, tz)} בשעה ${cmd.time}.`, { name: st.templates.studentNotice, params: [s.firstName, `נקבע לך שיעור ב${DAY_WORD(cmd.date, tz)} בשעה ${cmd.time}`] });
+      return c.text(`נקבע ✅ ${fullName(s)}, ${c.fmtLesson(r.lesson)}. ${sentNote(ok)}`);
     }
     case "cancel": {
       const future = await db.select().from(schema.lessons).where(and(eq(schema.lessons.studentId, s.id), eq(schema.lessons.status, "booked"), gte(schema.lessons.startAt, (cmd.date === c.now.toISODate() ? c.now.startOf("day") : c.now).toJSDate()))).orderBy(schema.lessons.startAt);
@@ -449,9 +452,9 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
       const ch = await change("lessons", l.id, { status: "cancelled", cancelledAt: new Date(), cancelledBy: "instructor", charge: 0 });
       const chs = l.kind === "external_test" ? [ch, await change("students", s.id, { testDate: null })] : [ch];
       await remember(c.b, { label: `ביטול השיעור של ${fullName(s)}, ${c.fmtLesson(l)}`, sid: s.id, changes: chs, tell: `השיעור ב${c.fmtLesson(l)} לא בוטל, הוא נשאר קבוע.` });
-      await messageStudent(c.b, s, { type: "buttons", text: `היי ${s.firstName}, המורה ביטל את השיעור ב${c.fmtLesson(l)} 🙏\nלקבוע מועד אחר?`, buttons: [{ id: "act:book", title: "לקבוע מועד אחר" }, { id: "act:later", title: "לא עכשיו" }] },
+      const ok = await messageStudent(c.b, s, { type: "buttons", text: `היי ${s.firstName}, המורה ביטל את השיעור ב${c.fmtLesson(l)} 🙏\nלקבוע מועד אחר?`, buttons: [{ id: "act:book", title: "לקבוע מועד אחר" }, { id: "act:later", title: "לא עכשיו" }] },
         { name: st.templates.studentNotice, params: [s.firstName, `השיעור ב${c.fmtLesson(l)} בוטל על ידי המורה`] });
-      await c.text(`ביטלתי ✅ ${fullName(s)}, ${c.fmtLesson(l)}. שלחתי הודעה.${l.kind === "external_test" ? "\n⚠️ זה ביטל רק את הרישום ביומן. בברוש הטסט עדיין קבוע." : ""}`);
+      await c.text(`ביטלתי ✅ ${fullName(s)}, ${c.fmtLesson(l)}. ${sentNote(ok)}${l.kind === "external_test" ? "\n⚠️ זה ביטל רק את הרישום ביומן. בברוש הטסט עדיין קבוע." : ""}`);
       return slotFreed(c.b, l, c.now);
     }
     case "no_show": {
@@ -464,9 +467,9 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
       const [pay] = await db.insert(schema.payments).values({ businessId: c.b.id, studentId: s.id, amount: cmd.amount, method: cmd.method ?? "", receivedBy: "whatsapp" }).returning();
       await remember(c.b, { label: `תשלום ${nis(cmd.amount)} מ${fullName(s)}`, sid: s.id, changes: [{ table: "payments", id: pay.id, before: null, after: { amount: cmd.amount } }], tell: `התשלום של ${nis(cmd.amount)} נרשם בטעות ובוטל.` });
       const bal = await balanceOf(s.id);
-      await messageStudent(c.b, s, `היי ${s.firstName}, קיבלנו תשלום של ${nis(cmd.amount)}${cmd.method ? ` ב${cmd.method}` : ""} 🙏\n${bal.balance > 0 ? `יתרה לתשלום: ${nis(bal.balance)}` : bal.balance < 0 ? `יש לך זכות של ${nis(-bal.balance)}` : "אין יתרה פתוחה 👌"}`,
+      const ok = await messageStudent(c.b, s, `היי ${s.firstName}, קיבלנו תשלום של ${nis(cmd.amount)}${cmd.method ? ` ב${cmd.method}` : ""} 🙏\n${bal.balance > 0 ? `יתרה לתשלום: ${nis(bal.balance)}` : bal.balance < 0 ? `יש לך זכות של ${nis(-bal.balance)}` : "אין יתרה פתוחה 👌"}`,
         { name: st.templates.studentNotice, params: [s.firstName, `התקבל תשלום של ${nis(cmd.amount)}`] });
-      return c.text(`נרשם ✅ ${nis(cmd.amount)} מ${fullName(s)}${cmd.method ? ` (${cmd.method})` : ""}.\n${bal.balance > 0 ? `עוד חייב ${nis(bal.balance)}` : bal.balance < 0 ? `יש זכות של ${nis(-bal.balance)}` : "הכל שולם 👌"}. שלחתי אישור.`);
+      return c.text(`נרשם ✅ ${nis(cmd.amount)} מ${fullName(s)}${cmd.method ? ` (${cmd.method})` : ""}.\n${bal.balance > 0 ? `עוד חייב ${nis(bal.balance)}` : bal.balance < 0 ? `יש זכות של ${nis(-bal.balance)}` : "הכל שולם 👌"}. ${sentNote(ok)}`);
     }
     case "debts": {
       const rows = (await Promise.all(people.map(async (p) => ({ p, bal: await balanceOf(p.id) })))).filter((x) => x.bal.balance > 0).sort((a, b) => b.bal.balance - a.bal.balance);
@@ -494,7 +497,7 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
     case "message": {
       if (!cmd.text) return c.text("מה לשלוח? למשל: שלח לדני: מחר אני מגיע ב-8");
       const ok = await messageStudent(c.b, s, `הודעה מהמורה:\n${cmd.text}`, { name: st.templates.studentNotice, params: [s.firstName, cmd.text] });
-      return c.text(ok ? `נשלח ל${fullName(s)} ✅` : `לא הצלחתי לשלוח ל${fullName(s)}: עברו 24 שעות מההודעה האחרונה שלו, ואין תבנית מאושרת להודעות יזומות.`);
+      return c.text(ok ? `נשלח ל${fullName(s)} ✅` : `ההודעה ל${fullName(s)} לא יצאה. ${sentNote(false).trim()}`);
     }
     case "broadcast": {
       if (!cmd.text) return c.text("מה לשלוח לכולם?");
@@ -511,10 +514,10 @@ async function run(c: Ctx, cmd: InstructorCmd, [s]: Student[], people: Student[]
     }
     case "passed": {
       const ch = await change("students", s.id, { status: "passed" });
-      await remember(c.b, { label: `${fullName(s)} עבר טסט`, sid: s.id, changes: [ch], tell: "ההודעה שעברת את הטסט נשלחה בטעות. התוצאה הקובעת היא זו שמגיעה ב-SMS ממשרד התחבורה." });
-      await messageStudent(c.b, s, passedText(s, c.now.toISODate()!), { name: st.templates.studentNotice, params: [s.firstName, "מזל טוב על הטסט! אסור לנהוג לפני תשלום על הרישיון"] });
+      await remember(c.b, { label: `${fullName(s)}: הטסט עבר`, sid: s.id, changes: [ch], tell: "ההודעה שעברת את הטסט נשלחה בטעות. התוצאה הקובעת היא זו שמגיעה ב-SMS ממשרד התחבורה." });
+      const ok = await messageStudent(c.b, s, passedText(s, c.now.toISODate()!), { name: st.templates.studentNotice, params: [s.firstName, "מזל טוב על הטסט! אסור לנהוג לפני תשלום על הרישיון"] });
       const left = await db.select().from(schema.lessons).where(and(eq(schema.lessons.studentId, s.id), eq(schema.lessons.status, "booked"), gte(schema.lessons.startAt, new Date()))).orderBy(schema.lessons.startAt);
-      return c.text(`${fullName(s)} סומן כ"עבר טסט" 🎉 ושלחתי ברכה.${left.length ? `\nעוד קבוע ביומן: ${left.map((l) => c.fmtLesson(l)).join(", ")}. לביטול: בטל ל${s.firstName}` : ""}`);
+      return c.text(`${fullName(s)}: הטסט סומן כעבר 🎉 ${sentNote(ok)}${left.length ? `\nעוד קבוע ביומן: ${left.map((l) => c.fmtLesson(l)).join(", ")}. לביטול: בטל ל${s.firstName}` : ""}`);
     }
     case "pause": case "resume": {
       await db.update(schema.businesses).set({ botEnabled: cmd.command === "resume" }).where(eq(schema.businesses.id, c.b.id));
@@ -551,8 +554,8 @@ async function sawSms(c: Ctx, s: Student, andApprove: boolean) {
   if (andApprove && s.status !== "active") return approve(c, s);
   if (s.status === "pending_approval") return c.text(`סימנתי שראית את ה-SMS של ${fullName(s)} ✅\nההרשמה עוד מחכה לאישור שלך. לאישור כתוב: אשר ${fullName(s)}`);
   const m = approvedMessage(c.b, s);
-  if (s.status === "active") await messageStudent(c.b, s, m.out, { name: settingsOf(c.b).templates.studentNotice, params: [s.firstName, m.short] });
-  return c.text(`סימנתי שראית את ה-SMS של ${fullName(s)} ✅${s.status === "active" ? " שלחתי הודעה." : ""}`);
+  const ok = s.status === "active" && await messageStudent(c.b, s, m.out, { name: settingsOf(c.b).templates.studentNotice, params: [s.firstName, m.short] });
+  return c.text(`סימנתי שראית את ה-SMS של ${fullName(s)} ✅${s.status === "active" ? ` ${sentNote(ok)}` : ""}`);
 }
 
 async function notSeen(c: Ctx, s: Student) {
@@ -571,9 +574,9 @@ async function approve(c: Ctx, s: Student) {
   await remember(c.b, { label: `אישור ההרשמה של ${fullName(s)}`, sid: s.id, changes: [ch], tell: "האישור נשלח בטעות, והפרטים שלך עוד אצל המורה." });
   const now = { ...s, status: "active" as const };
   const m = approvedMessage(c.b, now);
-  await messageStudent(c.b, s, m.out, { name: settingsOf(c.b).templates.studentNotice, params: [s.firstName, m.short] });
+  const ok = await messageStudent(c.b, s, m.out, { name: settingsOf(c.b).templates.studentNotice, params: [s.firstName, m.short] });
   const may = await clearedToStart(c.b, now, c.now.toISODate()!);
-  return c.text(`אישרתי את ${fullName(s)} ✅ שלחתי הודעה.${may.ok ? "" : `\nעוד לפני שיעור ראשון:\n${may.blockers.map((x) => `• ${x.instructor}`).join("\n")}`}${s.idNumberEnc ? "" : "\nחסר מספר תעודת זהות, וצריך אותו לספר התלמידים."}\nלא לשכוח לרשום גם בברוש. אחרי זה כתוב: רשמתי את ${fullName(s)} בברוש`);
+  return c.text(`אישרתי את ${fullName(s)} ✅ ${sentNote(ok)}${may.ok ? "" : `\nעוד לפני שיעור ראשון:\n${may.blockers.map((x) => `• ${x.instructor}`).join("\n")}`}${s.idNumberEnc ? "" : "\nחסר מספר תעודת זהות, וצריך אותו לספר התלמידים."}\nלא לשכוח לרשום גם בברוש. אחרי זה כתוב: רשמתי את ${fullName(s)} בברוש`);
 }
 
 // ---------- did the lessons take place? ----------
@@ -625,7 +628,7 @@ async function lessonsReply(c: Ctx, reply: string): Promise<unknown> {
 async function undoReply(c: Ctx, reply: string) {
   if (reply === "undo:no") return c.text("בסדר, הכול נשאר כמו שהוא.");
   const r = await undo(c.b, reply.slice(5));
-  if (r.ok) return c.text(`החזרתי את המצב לקדמותו ↩️\n"${r.label}" כבר לא בתוקף.${r.told ? " שלחתי לתלמיד תיקון." : ""}`);
+  if (r.ok) return c.text(`החזרתי את המצב לקדמותו ↩️\n"${r.label}" כבר לא בתוקף.${r.told ? " שלחתי לתלמיד תיקון." : r.told === false && r.meant ? `\n${sentNote(false).trim()}` : ""}`);
   return c.text(r.why === "changed" ? `לא ביטלתי: "${r.label}" כבר השתנה מאז. אפשר לתקן בפאנל.` : r.why === "taken" ? "לא ביטלתי: השעה הזאת כבר תפוסה ביומן." : "הפעולה הזאת כבר בוטלה או שעברה יממה, אז אי אפשר לבטל אותה מכאן.");
 }
 
@@ -637,15 +640,16 @@ async function lateCancel(c: Ctx, reply: string) {
   if (!row || row.l.status !== "booked") return c.text("השיעור הזה כבר לא קבוע.");
   const { l, s } = row;
   const tell = (t: string) => messageStudent(c.b, s, `היי ${s.firstName}, ${t}`, { name: settingsOf(c.b).templates.studentNotice, params: [s.firstName, t] });
-  if (how === "keep") { await tell(`השיעור ב${c.fmtLesson(l)} נשאר קבוע.`); return c.text("השיעור נשאר, עדכנתי את התלמיד."); }
+  if (how === "keep") return c.text(`השיעור נשאר קבוע. ${sentNote(await tell(`השיעור ב${c.fmtLesson(l)} נשאר קבוע.`))}`);
   if (how === "free") {
     const ch = await change("lessons", l.id, { status: "cancelled", cancelledAt: new Date(), cancelledBy: "student_late", charge: 0 });
     await remember(c.b, { label: `ביטול השיעור של ${fullName(s)}, ${c.fmtLesson(l)}`, sid: s.id, changes: [ch], tell: `השיעור ב${c.fmtLesson(l)} לא בוטל, הוא נשאר קבוע.` });
-    await tell(`השיעור ב${c.fmtLesson(l)} בוטל בלי חיוב.`);
-    return c.text(`ביטלתי בלי חיוב: ${fullName(s)}, ${c.fmtLesson(l)}. שלחתי הודעה.`);
+    const ok = await tell(`השיעור ב${c.fmtLesson(l)} בוטל בלי חיוב.`);
+    return c.text(`ביטלתי בלי חיוב: ${fullName(s)}, ${c.fmtLesson(l)}. ${sentNote(ok)}`);
   }
   const charge = await applyAbsence(c, s, l, "late_cancel");
-  await tell(`השיעור ב${c.fmtLesson(l)} בוטל.${charge ? ` לפי התנאים יש חיוב של ${nis(charge)}.` : charge === 0 ? " בלי חיוב." : " לגבי חיוב, המורה יחליט."}`);
+  const ok = await tell(`השיעור ב${c.fmtLesson(l)} בוטל.${charge ? ` לפי התנאים יש חיוב של ${nis(charge)}.` : charge === 0 ? " בלי חיוב." : " לגבי חיוב, המורה יחליט."}`);
+  if (!ok) await c.text(sentNote(false).trim());
 }
 
 /** A late cancellation or a no-show: charged by the instructor's rule, or he is asked (then null is returned). */
@@ -692,5 +696,5 @@ async function broadcastConfirm(c: Ctx, reply: string) {
   const actives = (await studentsOf(c.b.id)).filter((s) => s.status === "active");
   let ok = 0;
   for (const s of actives) if (await messageStudent(c.b, s, `הודעה מהמורה:\n${p.cmd.text}`, { name: st.templates.studentNotice, params: [s.firstName, p.cmd.text] })) ok++;
-  return c.text(`נשלח ל-${ok} מתוך ${actives.length} תלמידים ✅${ok < actives.length ? "\nחלק לא קיבלו כי עברו 24 שעות מההודעה האחרונה שלהם ואין תבנית מאושרת." : ""}`);
+  return c.text(`נשלח ל-${ok} מתוך ${actives.length} תלמידים ✅${ok < actives.length ? "\nהשאר יקבלו אותה כשיכתבו לי שוב, כי עברו יותר מ-24 שעות מההודעה האחרונה שלהם." : ""}`);
 }

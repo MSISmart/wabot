@@ -5,7 +5,7 @@ import type { Student } from "@/db/schema";
 import { DAY_NAMES } from "@/lib/time";
 import type { Ctx } from "../bot";
 import { bookLesson, fullName } from "../core";
-import { messageStudent } from "../notify";
+import { messageStudent, sentNote } from "../notify";
 import { DAY_WORD, matchByName, norm } from "../parse";
 import { DAY, edit, explain, rearrange, type Draft, type Edit } from "./draft";
 import { approvalText, approve, comingWeek, draftOut, makeDraft, markSent, moments, planOf, readWeek, refresh, saveDraft, thisWeek, withPinned, type Week } from "./week";
@@ -178,8 +178,8 @@ async function moveBooked(c: Ctx, e: Extract<Edit, { do: "move" | "add" }>) {
   const r = await bookLesson(c.b, { student: s, dateISO: date, time: hm(e.start), units: old?.units ?? c.st.studentUnits[0] ?? 100, source: "instructor", ignoreHours: true, replaces: old?.id, pickup: old?.pickup || undefined, now: c.now });
   if (!r.ok) return c.text(r.reason === "taken" ? `${hm(e.start)} ב${DAY_WORD(date, c.tz)} תפוס.` : `אי אפשר: ${r.message}`);
   if (old) await db.update(schema.lessons).set({ cancelledBy: "instructor" }).where(eq(schema.lessons.id, old.id));
-  await messageStudent(c.b, s, `היי ${s.firstName}, המורה ${old ? "הזיז את השיעור שלך" : "קבע לך שיעור"} 📅 ${c.fmtLesson(r.lesson)}${old ? `, במקום ${c.fmtLesson(old)}` : ""}.`, { name: c.st.templates.studentNotice, params: [s.firstName, `${old ? "השיעור שלך הוזז ל" : "נקבע לך שיעור ב"}${c.fmtLesson(r.lesson)}`] });
-  return c.text(`${old ? "הוזז" : "נקבע"} ✅ ${fullName(s)}, ${c.fmtLesson(r.lesson)}. שלחתי הודעה.`);
+  const ok = await messageStudent(c.b, s, `היי ${s.firstName}, המורה ${old ? "הזיז את השיעור שלך" : "קבע לך שיעור"} 📅 ${c.fmtLesson(r.lesson)}${old ? `, במקום ${c.fmtLesson(old)}` : ""}.`, { name: c.st.templates.studentNotice, params: [s.firstName, `${old ? "השיעור שלך הוזז ל" : "נקבע לך שיעור ב"}${c.fmtLesson(r.lesson)}`] });
+  return c.text(`${old ? "הוזז" : "נקבע"} ✅ ${fullName(s)}, ${c.fmtLesson(r.lesson)}. ${sentNote(ok)}`);
 }
 
 /** His yes to one of the hours found for a student who asked after the week was out. */
@@ -187,8 +187,8 @@ async function setHour(c: Ctx, reply: string, people: Student[]) {
   const [, a, date, hh, mm, u, old] = reply.split(":");
   if (a === "no") {
     const s = people.find((x) => x.id === date);
-    if (s) await messageStudent(c.b, s, `היי ${s.firstName}, בדקתי עם המורה, והפעם זה לא הסתדר. אפשר לכתוב לי זמנים אחרים 🙂`, { name: c.st.templates.studentNotice, params: [s.firstName, "הזמנים שביקשת לא הסתדרו הפעם. אפשר לכתוב לי זמנים אחרים"] });
-    return c.text(s ? `בסדר, כתבתי ל${fullName(s)} שלא הסתדר.` : "בסדר.");
+    const ok = !!s && await messageStudent(c.b, s, `היי ${s.firstName}, בדקתי עם המורה, והפעם זה לא הסתדר. אפשר לכתוב לי זמנים אחרים 🙂`, { name: c.st.templates.studentNotice, params: [s.firstName, "הזמנים שביקשת לא הסתדרו הפעם. אפשר לכתוב לי זמנים אחרים"] });
+    return c.text(s ? `בסדר, לא נקבע ל${fullName(s)}. ${sentNote(ok)}` : "בסדר.");
   }
   const s = people.find((x) => x.id === a);
   if (!s) return c.text("התלמיד הזה כבר לא פעיל.");
@@ -201,8 +201,8 @@ async function setHour(c: Ctx, reply: string, people: Student[]) {
   if (old && was?.status !== "booked") return c.text(`השיעור ש${fullName(s)} ביקש להזיז כבר לא קבוע, אז לא שיניתי כלום.`);
   const r = await bookLesson(c.b, { student: s, dateISO: date, time: `${hh}:${mm}`, units: +u || 100, source: "instructor", ignoreHours: true, replaces: was?.id, pickup: was?.pickup || undefined, now: c.now });
   if (!r.ok) return c.text(r.reason === "taken" ? "השעה הזאת נתפסה בינתיים." : `אי אפשר: ${r.message}`);
-  await messageStudent(c.b, s, `היי ${s.firstName}, המורה אישר ✅ ${was ? "השיעור עבר ל" : "נקבע לך שיעור ב"}${c.fmtLesson(r.lesson)}${was ? `, במקום ${c.fmtLesson(was)}` : ""}.`, { name: c.st.templates.studentNotice, params: [s.firstName, `המורה אישר: ${c.fmtLesson(r.lesson)}`] });
-  return c.text(`נקבע ✅ ${fullName(s)}, ${c.fmtLesson(r.lesson)}. שלחתי הודעה.`);
+  const ok = await messageStudent(c.b, s, `היי ${s.firstName}, המורה אישר ✅ ${was ? "השיעור עבר ל" : "נקבע לך שיעור ב"}${c.fmtLesson(r.lesson)}${was ? `, במקום ${c.fmtLesson(was)}` : ""}.`, { name: c.st.templates.studentNotice, params: [s.firstName, `המורה אישר: ${c.fmtLesson(r.lesson)}`] });
+  return c.text(`נקבע ✅ ${fullName(s)}, ${c.fmtLesson(r.lesson)}. ${sentNote(ok)}`);
 }
 
 /** His yes to offer a freed hour to one student, who can still say no. */
@@ -213,7 +213,7 @@ async function give(c: Ctx, reply: string, people: Student[]) {
   if (!s) return c.text("התלמיד הזה כבר לא פעיל.");
   if (DateTime.fromISO(`${date}T${hh}:${mm}`, { zone: c.tz }) <= c.now) return c.text("השעה הזאת כבר עברה.");
   const ok = await messageStudent(c.b, s, { type: "buttons", text: `היי ${s.firstName}, התפנה שיעור: ${DAY_WORD(date, c.tz)} בשעה ${hh}:${mm}. מתאים לך?`, buttons: [{ id: `wktake:${date}:${hh}:${mm}:${u}`, title: "כן, לקבוע" }, { id: "wkpass", title: "לא הפעם" }] },
-    { name: c.st.templates.studentNotice, params: [s.firstName, `התפנה שיעור ב${DAY_WORD(date, c.tz)} בשעה ${hh}:${mm}. מתאים לך? אפשר לכתוב לי כאן`] });
+    { name: c.st.templates.studentNotice, params: [s.firstName, `התפנה שיעור ב${DAY_WORD(date, c.tz)} בשעה ${hh}:${mm}. מתאים לך? אפשר לכתוב לי כאן`] }, false); // an old offer is worth nothing tomorrow
   return c.text(ok ? `הצעתי ל${fullName(s)}. אעדכן כשתגיע תשובה.` : `ההודעה לא הגיעה ל${fullName(s)}: עברו 24 שעות מההודעה האחרונה, ואין תבנית מאושרת.`);
 }
 

@@ -243,11 +243,11 @@ export function draftOut(w: Week, p: WeekPlan, title?: string): OutMsg[] {
   return msgs;
 }
 /** Sends on our own initiative. Outside WhatsApp's 24 hours only one short line can go, and the draft waits for him to write. */
-async function tell(b: Business, msgs: OutMsg[], short: string) {
+async function tell(b: Business, msgs: OutMsg[], short: string, keep = true) {
   const wa = instructorWaId(b);
   if (wa) {
     const { contact, conversation } = await contactFor(b, wa);
-    if (!windowOpen(contact, conversation)) return alertInstructor(b, short);
+    if (!windowOpen(contact, conversation)) return alertInstructor(b, short, keep);
   }
   for (const m of msgs) await alertInstructor(b, m);
 }
@@ -339,7 +339,7 @@ export const unitsFor = (b: Business, minutes: number) => Math.round((minutes * 
 export function approvalText(r: Extract<Approval, { ok: true }>): string {
   const lines = [`נשלח ✅ ${r.booked === 1 ? "נקבע שיעור אחד" : `נקבעו ${r.booked} שיעורים`}, וכל תלמיד קיבל רק את השעה שלו.`];
   if (r.failed.length) lines.push(`⚠️ לא הצלחתי לקבוע:\n${r.failed.map((f) => `• ${f.name}: ${f.why}`).join("\n")}`);
-  if (r.unreached.length) lines.push(`⚠️ השיעור נקבע אבל ההודעה לא הגיעה ל: ${r.unreached.join(", ")}. עברו 24 שעות מההודעה האחרונה שלהם ואין תבנית מאושרת, אז כדאי לכתוב להם בעצמך.`);
+  if (r.unreached.length) lines.push(`⚠️ השיעור נקבע אבל ההודעה לא הגיעה ל: ${r.unreached.join(", ")}. עברו 24 שעות מההודעה האחרונה שלהם אז ההודעה תימסר להם רק כשיכתבו לי. כדאי לעדכן אותם בטלפון.`);
   return lines.join("\n\n");
 }
 
@@ -408,7 +408,7 @@ export async function weeklyJobs(b: Business, nowDate: Date): Promise<number> {
       const s = w.students.get(id)!;
       if (w.people.get(id)?.excluded) continue;
       const close = `${DAY_WORD(m.cutoff.toISODate()!, b.timezone)} בשעה ${m.cutoff.toFormat("HH:mm")}`;
-      if (await messageStudent(b, s, `היי ${s.firstName} 🙂 מתי נוח לך לשיעור בשבוע הבא?\nאפשר לכתוב חופשי, למשל "רק שישי" או "אחרי ארבע, לא שלישי". אוספים בקשות עד ${close}.`, { name: st.templates.studentNotice, params: [s.firstName, `מתי נוח לך לשיעור בשבוע הבא? אוספים בקשות עד ${close}`] })) sent++;
+      if (await messageStudent(b, s, `היי ${s.firstName} 🙂 מתי נוח לך לשיעור בשבוע הבא?\nאפשר לכתוב חופשי, למשל "רק שישי" או "אחרי ארבע, לא שלישי". אוספים בקשות עד ${close}.`, { name: st.templates.studentNotice, params: [s.firstName, `מתי נוח לך לשיעור בשבוע הבא? אוספים בקשות עד ${close}`] }, false)) sent++;
     }
   }
   if (!cur && now >= m.draft) {
@@ -432,7 +432,7 @@ export async function weeklyJobs(b: Business, nowDate: Date): Promise<number> {
     if (quiet && !motzash) continue;
     await db.update(schema.weekPlans).set({ reminders: p.reminders + 1, sentAt: nowDate }).where(eq(schema.weekPlans.id, p.id));
     const started = p.weekStart < ws;
-    await tell(b, [{ type: "text", text: `הלו״ז ${started ? "של השבוע" : "לשבוע הבא"} עוד מחכה לאישור שלך, והתלמידים עוד לא יודעים מתי השיעור.${started ? " שעות שכבר עברו לא ייקבעו." : ""}\nכתוב "טיוטה" לראות אותו, או "אשר לוז" לשלוח.` }], `הלו״ז ${started ? "של השבוע" : "לשבוע הבא"} עוד מחכה לאישור שלך. כתוב לי "טיוטה".`);
+    await tell(b, [{ type: "text", text: `הלו״ז ${started ? "של השבוע" : "לשבוע הבא"} עוד מחכה לאישור שלך, והתלמידים עוד לא יודעים מתי השיעור.${started ? " שעות שכבר עברו לא ייקבעו." : ""}\nכתוב "טיוטה" לראות אותו, או "אשר לוז" לשלוח.` }], `הלו״ז ${started ? "של השבוע" : "לשבוע הבא"} עוד מחכה לאישור שלך. כתוב לי "טיוטה".`, false);
     sent++;
   }
   return sent;

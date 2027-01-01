@@ -227,7 +227,7 @@ describe("before the first lesson", () => {
     await setSettings({ theoryFirst: true });
     const p = await ready("רוני פז");
     expect((await p.say(`תקבע לי ל-${dm(4)} ב-12`)).st).toContain("תאוריה");
-    expect((await p.ins("רוני פז עברה תיאוריה")).ins).toContain("עבר תאוריה ב-");
+    expect((await p.ins("רוני פז עברה תיאוריה")).ins).toContain("תאוריה עברה ב-");
     expect((await p.say(`תקבע לי ל-${dm(4)} ב-12`)).st).toContain("נקבע");
     await setSettings({ theoryFirst: false });
   });
@@ -342,13 +342,25 @@ describe("the instructor's own numbers are read as written", () => {
     const at = async () => { const l = (await p.lessons("booked")).at(-1)!; const d = DateTime.fromJSDate(l.startAt, { zone: TZ }); await db.update(schema.lessons).set({ status: "cancelled" }).where(eq(schema.lessons.id, l.id)); return d.toFormat("d/M HH:mm"); };
     const day = NOW.plus({ days: 6 }), dots = day.toFormat("d.M"), full = day.toFormat("d.M.yyyy");
     for (const [t, want] of [[`תקבע ללביא נוי ${dm(6)} ב-10:30`, "10:30"], [`תקבע ללביא נוי ${dots} ב-10.45`, "10:45"], [`תקבע ללביא נוי ${full} ב-8:15`, "08:15"],
-      [`קבע שיעור ללביא נוי ${dm(6)} בשעה 9 וחצי`, "09:30"], [`תקבע ללביא נוי ${dm(6)} אחרי הצהריים ב-5`, "17:00"], [`תקבע ללביא נוי ב-11:20 ${dm(6)} כפול`, "11:20"]]) {
+      [`קבע שיעור ללביא נוי ${dm(6)} בשעה 9 וחצי`, "09:30"], [`תקבע ללביא נוי ${dm(6)} אחרי הצהריים ב-5`, "17:00"], [`תקבע ללביא נוי ${dm(6)} ב-07:30`, "07:30"], [`תקבע ללביא נוי ב-11:20 ${dm(6)} כפול`, "11:20"]]) {
       const r = await p.ins(t); expect(r.ins, t).toContain("נקבע ✅"); expect(await at(), t).toBe(`${dm(6)} ${want}`);
     }
     expect((await p.ins(`תחסום ${dm(6)} 14:30-16:00`)).ins).toContain("14:30–16:00");
     expect((await p.ins(`תחסום ${dm(7)} 14-16`)).ins).toContain("14:00–16:00");
     await p.ins("קיבלתי 1,200 מלביא נוי ביט"); expect((await balanceOf((await p.row()).id)).paid).toBe(1200);
     await db.delete(schema.blocks).where(eq(schema.blocks.businessId, b.id));
+  });
+});
+
+describe("WhatsApp's 24 hours", () => {
+  it("the instructor is told that the student didn't get it, and the student gets it on the next message", async () => {
+    title("התלמיד לא כתב יותר מיממה");
+    const p = await ready("זיו ארז"); const db = await getDb(); const s = await p.row();
+    await db.update(schema.conversations).set({ lastInboundAt: new Date(Date.now() - 25 * 3600_000) }).where(eq(schema.conversations.contactId, s.contactId!));
+    let r = await p.ins(`תקבע לזיו ארז ${dm(7)} ב-17`);
+    expect(r.ins).toContain("נקבע ✅"); expect(r.ins).toContain("ההודעה לא יצאה"); expect(r.st).toBe("");
+    r = await p.say("היי"); expect(r.st).toContain("המורה קבע לך שיעור"); expect(r.st).toContain("17:00");
+    r = await p.say("היי"); expect(r.st).not.toContain("המורה קבע לך");
   });
 });
 

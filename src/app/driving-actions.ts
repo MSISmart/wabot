@@ -89,6 +89,7 @@ export async function decideStudentAction(bid: string, sid: string, approve: boo
   const [b] = await db.select().from(schema.businesses).where(eq(schema.businesses.id, bid));
   const cfg = settingsOf(b);
   const reason = s(f, "reason");
+  let told = false;
   if (approve) {
     // Approving without having seen the ministry message is not possible from here either.
     if (!st.medicalSeenAt && !f.get("medicalSeen")) back(`/b/${bid}/students/${sid}`, "error", "לפני אישור צריך לסמן שראית את ה-SMS השני, ושהוא של התלמיד הזה");
@@ -98,16 +99,16 @@ export async function decideStudentAction(bid: string, sid: string, approve: boo
       status: "active", medicalSeenAt: seen, idStatus: st.idNumberEnc ? "approved" : "missing", sms2Status: "approved", idMediaUrl: null, sms1MediaUrl: null, sms2MediaUrl: null, rejectReason: "",
     }).where(eq(schema.students.id, sid));
     const m = approvedMessage(b, st);
-    await messageStudent(b, st, m.out, { name: cfg.templates.studentNotice, params: [st.firstName, m.short] });
+    told = await messageStudent(b, st, m.out, { name: cfg.templates.studentNotice, params: [st.firstName, m.short] });
   } else {
     await db.update(schema.students).set({
       status: "rejected", rejectReason: reason, idStatus: st.idStatus === "pending" ? "missing" : st.idStatus, sms1Status: st.sms1Status === "pending" ? "missing" : st.sms1Status,
       sms2Status: st.sms2Status === "pending" ? "missing" : st.sms2Status, idMediaUrl: null, sms1MediaUrl: null, sms2MediaUrl: null,
     }).where(eq(schema.students.id, sid));
-    await messageStudent(b, st, `היי ${st.firstName}, המורה עבר על הפרטים ועוד אי אפשר להתחיל.${reason ? `\nהסיבה: ${reason}` : ""}\nאפשר לשלוח שוב את המסמכים כאן, ואעביר אותם לאישור.`,
+    told = await messageStudent(b, st, `היי ${st.firstName}, המורה עבר על הפרטים ועוד אי אפשר להתחיל.${reason ? `\nהסיבה: ${reason}` : ""}\nאפשר לשלוח שוב את המסמכים כאן, ואעביר אותם לאישור.`,
       { name: cfg.templates.studentNotice, params: [st.firstName, `ההרשמה לא אושרה${reason ? `: ${reason}` : ""}`] });
   }
-  back(`/b/${bid}/students/${sid}`, "ok", approve ? "התלמיד אושר וקיבל הודעה" : "התלמיד נדחה וקיבל הודעה");
+  back(`/b/${bid}/students/${sid}`, "ok", `${approve ? "התלמיד אושר" : "התלמיד נדחה"}${told ? " וקיבל הודעה" : ". ההודעה לא יצאה כי עברו 24 שעות מאז שכתב לבוט, כדאי לעדכן בטלפון"}`);
 }
 
 // ---------- lessons ----------
@@ -146,6 +147,7 @@ export async function lessonStatusAction(bid: string, lessonId: string, f: FormD
   const full = l.fixedPrice ?? Math.round((l.units * l.pricePerUnit) / 100);
   if (action === "cancel") {
     await db.update(schema.lessons).set({ status: "cancelled", cancelledAt: new Date(), cancelledBy: "dashboard", charge: 0 }).where(eq(schema.lessons.id, l.id));
+    if (l.kind === "external_test") await db.update(schema.students).set({ testDate: null }).where(eq(schema.students.id, l.studentId));
     if (f.get("notify")) {
       const [st] = await db.select().from(schema.students).where(eq(schema.students.id, l.studentId));
       const d = DateTime.fromJSDate(l.startAt, { zone: business.timezone });

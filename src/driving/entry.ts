@@ -9,7 +9,7 @@ import { logEvent } from "@/lib/log";
 import { Ctx, handleDrivingMessage } from "./bot";
 import { calendarChanged } from "./calendar";
 import { isInstructor } from "./instructor";
-import { alertInstructor } from "./notify";
+import { alertInstructor, catchUp } from "./notify";
 
 /** How long to wait for more messages before answering. Several quick messages get one answer. */
 export const debounceMs = () => (process.env.DEBOUNCE_MS !== undefined ? +process.env.DEBOUNCE_MS : 3000);
@@ -47,6 +47,7 @@ export async function handleDriving(b: Business, contact: Contact, conversation:
       : [inb];
     const ctx = new Ctx(b, contact, fresh, now ?? DateTime.now().setZone(b.timezone));
     try {
+      await catchUp(b, contact, fresh);
       await handleDrivingMessage(ctx, inbs);
     } catch (e) {
       // Nobody is left without an answer: the student hears back, the instructor is told, the error is logged.
