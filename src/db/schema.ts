@@ -149,7 +149,7 @@ export const webhookEvents = pgTable("webhook_events", {
 });
 
 // ---------- driving school ----------
-export type FlowState = { flow: "idle" | "registering" | "booking" | "cancelling" | "moving" | "confirm"; data: Record<string, unknown>; at: number };
+export type FlowState = { flow: "idle" | "registering" | "booking" | "cancelling" | "moving" | "confirm" | "weekly"; data: Record<string, unknown>; at: number };
 
 export const students = pgTable("students", {
   id: id(),
@@ -253,6 +253,40 @@ export const calendarLinks = pgTable("calendar_links", {
   createdAt: created(),
 });
 export type CalendarLink = typeof calendarLinks.$inferSelect;
+
+// ---------- weekly timetable (an optional way to work, next to instant booking) ----------
+/** When a student can come in one week (weekStart = that Sunday), or every week (weekStart = ""). One row per student and week. */
+export const weeklyWishes = pgTable("weekly_wishes", {
+  id: id(),
+  businessId: uuid("business_id").notNull().references(() => businesses.id, { onDelete: "cascade" }),
+  studentId: uuid("student_id").notNull().references(() => students.id, { onDelete: "cascade" }),
+  weekStart: text("week_start").notNull(),
+  wish: jsonb("wish").$type<import("../driving/weekly/wish").Wish>(), // null = the bot didn't understand the message (raw)
+  raw: text("raw").notNull().default(""),
+  status: text("status").$type<"pending" | "confirmed" | "unclear">().notNull().default("pending"), // pending = the student hasn't said "yes, that's right"
+  late: boolean("late").notNull().default(false), // first asked after the cutoff
+  createdAt: created(), // when they first asked for this week: breaks ties
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, (t) => [uniqueIndex("wishes_student_week").on(t.studentId, t.weekStart), index("wishes_biz_week").on(t.businessId, t.weekStart)]);
+
+export const weekPlans = pgTable("week_plans", {
+  id: id(),
+  businessId: uuid("business_id").notNull().references(() => businesses.id, { onDelete: "cascade" }),
+  weekStart: text("week_start").notNull(),
+  // draft: only the instructor sees it. publishing: he approved, lessons and messages are going out. published: done. expired: the week passed without his approval
+  status: text("status").$type<"draft" | "publishing" | "published" | "expired">().notNull().default("draft"),
+  version: integer("version").notNull().default(1), // an approval counts only for the version he was shown
+  data: jsonb("data").$type<import("../driving/weekly/draft").Draft>().notNull(),
+  told: jsonb("told").$type<string[]>().notNull().default([]), // students already handled while publishing
+  failed: jsonb("failed").$type<string[]>().notNull().default([]), // students whose message could not be delivered
+  reminders: integer("reminders").notNull().default(0),
+  sentAt: ts("sent_at"), // when the draft last went to the instructor
+  publishedAt: ts("published_at"),
+  createdAt: created(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, (t) => [uniqueIndex("plans_biz_week").on(t.businessId, t.weekStart)]);
+export type WeeklyWish = typeof weeklyWishes.$inferSelect;
+export type WeekPlan = typeof weekPlans.$inferSelect;
 
 export type DocStatus = "missing" | "pending" | "approved" | "rejected";
 export type StudentStatus = "registering" | "pending_approval" | "active" | "rejected" | "passed" | "inactive";

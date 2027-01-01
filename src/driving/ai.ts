@@ -18,7 +18,7 @@ let fake: Fake | null = null;
 export const setDrivingAiFake = (f: Fake | null) => { fake = f; };
 export const drivingAiOn = (b: Business) => !!fake || (llmConfigured() && b.settings.aiEnabled !== false);
 
-async function callJson(b: Business, kind: string, system: string, user: string, schema: Schema, model?: string) {
+export async function callJson(b: Business, kind: string, system: string, user: string, schema: Schema, model?: string) {
   if (fake) { const m = user.match(/### ההודעה החדשה\n([\s\S]*)\n###$/); return fake(kind, m ? m[1] : user); }
   const r = await llmJson({ kind, system, user, schema, businessId: b.id, model });
   return r?.data ?? null;
@@ -130,7 +130,7 @@ const studentSchema = obj({
   units: nullable("integer"), lesson_date: nullable("string"), reply: nullable("string"),
 });
 
-const userBlock = (history: string, text: string) =>
+export const userBlock = (history: string, text: string) =>
   `${history ? `### השיחה עד עכשיו\n${history}\n` : ""}### ההודעה החדשה\n${text.slice(0, 1200)}\n###`;
 
 /** Validates the model's answer; anything malformed becomes null. */

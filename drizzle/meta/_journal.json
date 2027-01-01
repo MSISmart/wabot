@@ -43,6 +43,13 @@
       "when": 1798808414373,
       "tag": "0005_living_quentin_quire",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798808667372,
+      "tag": "0006_mighty_tana_nile",
+      "breakpoints": true
     }
   ]
 }

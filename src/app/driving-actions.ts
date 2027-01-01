@@ -6,6 +6,8 @@ import { redirect } from "next/navigation";
 import { getDb, schema } from "@/db";
 import type { Student } from "@/db/schema";
 import { bookLesson, encryptId, fullName, normPhone, settingsOf, validIsraeliId } from "@/driving/core";
+import { travelKey } from "@/driving/weekly/plan";
+import { slotFreed } from "@/driving/weekly/week";
 import { calendarChanged, disconnectCalendar, parseEmail, shareCalendar } from "@/driving/calendar";
 import { approvedMessage } from "@/driving/messages";
 import { alertInstructor, messageStudent } from "@/driving/notify";
@@ -150,6 +152,7 @@ export async function lessonStatusAction(bid: string, lessonId: string, f: FormD
       await messageStudent(business, st, { type: "buttons", text: `היי ${st.firstName}, השיעור ב-${d.toFormat("d/M")} בשעה ${d.toFormat("HH:mm")} בוטל 🙏\nלקבוע מועד אחר?`, buttons: [{ id: "act:book", title: "לקבוע מועד אחר" }, { id: "act:later", title: "לא עכשיו" }] },
         { name: settingsOf(business).templates.studentNotice, params: [st.firstName, `השיעור ב-${d.toFormat("d/M")} בשעה ${d.toFormat("HH:mm")} בוטל`] });
     }
+    await slotFreed(business, l, DateTime.now().setZone(business.timezone));
   } else if (action === "no_show") {
     await db.update(schema.lessons).set({ status: "no_show", confirmedAt: null, charge: n(f, "charge", 0, 10000, full) }).where(eq(schema.lessons.id, l.id));
   } else if (action === "completed") {
@@ -235,8 +238,17 @@ export async function saveDrivingSettingsAction(bid: string, f: FormData) {
   const charge = (k: string): Charge => (["none", "half", "full", "ask"].includes(s(f, k)) ? (s(f, k) as Charge) : "ask");
   const hm = (k: string, def: string) => (/^([01]\d|2[0-3]):[0-5]\d$/.test(s(f, k)) ? s(f, k) : def);
   const units = ["100", "150", "200", "300"].filter((u) => f.get(`su:${u}`)).map(Number);
+  const time = (k: string, was: string) => (s(f, k) === "" ? "" : hm(k, was));
+  const pick = <T extends string>(k: string, of: readonly T[], was: T): T => (of.includes(s(f, k) as T) ? (s(f, k) as T) : was);
+  const pairs = s(f, "w_pairs").split("\n").map((l) => l.split(",").map((x) => x.trim())).filter((p) => p.length === 3 && p[0] && p[1] && p[0] !== p[1] && /^\d{1,3}$/.test(p[2]));
   const next: DrivingSettings = {
     ...cur,
+    weekly: {
+      on: !!f.get("w_on"), cutoffAt: hm("w_cutoffAt", cur.weekly.cutoffAt), draftAt: time("w_draftAt", cur.weekly.draftAt), askAt: time("w_askAt", cur.weekly.askAt),
+      travelMinutes: n(f, "w_travel", 0, 120, cur.weekly.travelMinutes), travel: Object.fromEntries(pairs.map(([a, z, m]) => [travelKey(a, z), +m])),
+      breakAfterMinutes: n(f, "w_breakAfter", 0, 600, cur.weekly.breakAfterMinutes), breakMinutes: n(f, "w_break", 5, 180, cur.weekly.breakMinutes),
+      debt: pick("w_debt", ["flag", "last", "block"] as const, cur.weekly.debt), debtOver: n(f, "w_debtOver", 0, 100000, cur.weekly.debtOver), silent: pick("w_silent", ["skip", "repeat"] as const, cur.weekly.silent),
+    },
     unitMinutes: n(f, "unitMinutes", 15, 120, cur.unitMinutes), unitPrice: n(f, "unitPrice", 30, 2000, cur.unitPrice),
     studentUnits: units.length ? units : [100], bufferMinutes: n(f, "bufferMinutes", 0, 60, cur.bufferMinutes),
     minLeadHours: n(f, "minLeadHours", 0, 72, cur.minLeadHours), maxDaysAhead: n(f, "maxDaysAhead", 1, 60, cur.maxDaysAhead),

@@ -9,6 +9,7 @@ import { waitingLessons } from "./instructor";
 import { kindLabel } from "./messages";
 import { alertInstructor, messageStudent, quietNow } from "./notify";
 import { DAY_WORD } from "./parse";
+import { weeklyJobs } from "./weekly/week";
 import { expiringDocs, showDate } from "./readiness";
 
 const nis = (n: number) => `${n.toLocaleString("he-IL")} ₪`;
@@ -16,13 +17,14 @@ const nis = (n: number) => `${n.toLocaleString("he-IL")} ₪`;
 export async function runDrivingJobs(now = new Date()) {
   const db = await getDb();
   const list = await db.select().from(schema.businesses).where(eq(schema.businesses.kind, "driving"));
-  const out = { reminders: 0, payments: 0, summaries: 0 };
+  const out = { reminders: 0, payments: 0, summaries: 0, weekly: 0 };
   for (const b of list) {
     try {
       out.reminders += await lessonReminders(b, now);
       out.payments += await paymentReminders(b, now);
       await askAboutLessons(b, now);
       out.summaries += await dailySummary(b, now);
+      out.weekly += await weeklyJobs(b, now);
       await syncCalendar(b.id); // safety net: normally nothing is left to do
     } catch (e) {
       await logEvent(b.id, "error", "job_failed", "משימה מתוזמנת של בית הספר נכשלה", { error: e instanceof Error ? e.stack : String(e) });
