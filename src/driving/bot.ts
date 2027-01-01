@@ -8,11 +8,15 @@ import { logEvent } from "@/lib/log";
 import { fixWeekday, transcript } from "@/lib/llm";
 import { aiRegistration, aiStudentIntent, drivingAiOn, type RegFields, type StudentContext, type StudentIntent } from "./ai";
 import {
-  balanceOf, bookLesson, encryptId, fullName, lessonsTowardTest, nowIn, openDays, settingsOf, slotsOn, studentRuleCheck,
+  balanceOf, bookLesson, clearedOn, encryptId, fullName, hadLesson, lessonPrice, lessonsTowardTest, nowIn, openDays, settingsOf, slotsOn, studentRuleCheck,
   upcomingLessons, validIsraeliId, hoursFor, fullDays, timeFreeOn,
 } from "./core";
-import { handleInstructor, isInstructor } from "./instructor";
+import { handleInstructor, isInstructor, sawQuestion } from "./instructor";
+import { kindLabel } from "./messages";
+import { readMinistrySms } from "./ministry-sms";
 import { alertInstructor } from "./notify";
+import { addMonths, LESSON_AGE_MONTHS, parseBirthDate, showDate } from "./readiness";
+import { acceptsTerms, termsVersionOf } from "./terms";
 import { hoursText } from "@/lib/defaults";
 import { DAY_PARTS, DAY_WORD, isBareTime, norm, parseDate, parseDayPart, parseTimes, parseUnits, type DayPart } from "./parse";
 
@@ -32,7 +36,7 @@ export class Ctx {
   list(t: string, button: string, rows: { id: string; title: string; description?: string }[]) { return this.send({ type: "list", text: t, button, rows }); }
   fmtLesson(l: Lesson) {
     const s = DateTime.fromJSDate(l.startAt, { zone: this.tz });
-    return `${DAY_WORD(s.toISODate()!, this.tz)} בשעה ${s.toFormat("HH:mm")} (${unitsLabel(l.units)}, ${Math.round((l.endAt.getTime() - l.startAt.getTime()) / 60000)} דק׳)`;
+    return `${DAY_WORD(s.toISODate()!, this.tz)} בשעה ${s.toFormat("HH:mm")} (${kindLabel(l) ? `${kindLabel(l)}, ` : l.units === 100 ? "" : `${unitsLabel(l.units)}, `}${Math.round((l.endAt.getTime() - l.startAt.getTime()) / 60000)} דק׳)`;
   }
 }
 
@@ -68,23 +72,23 @@ export async function handleDrivingMessage(c: Ctx, inbs: Inbound[]) {
     case "passed": case "inactive":
       if (/שיעור|לקבוע|תקבע/.test(text)) return c.text("התיק שלך אצלנו סגור כרגע. כתבתי למורה שפנית, והוא יחזור אליך 🙏")
         .then(() => alertInstructor(c.b, `${fullName(student)} (${student.phone}), תלמיד לא פעיל, ביקש לקבוע שיעור.`));
-      return active(c, student, text, reply);
-    default: return active(c, student, text, reply);
+      return active(c, student, text, reply, media);
+    default: return active(c, student, text, reply, media);
   }
 }
 
 // =====================================================================================
 // registration
 // =====================================================================================
-type Need = "first_name" | "last_name" | "address" | "gear" | "id" | "sms1" | "sms2";
+type Need = "first_name" | "last_name" | "address" | "birth" | "gear" | "id" | "sms2";
 function missing(c: Ctx, s: Student): Need[] {
   const out: Need[] = [];
   if (!s.firstName) out.push("first_name");
   if (!s.lastName) out.push("last_name");
   if (!s.street || !s.houseNumber || !s.city) out.push("address");
+  if (!s.birthDate) out.push("birth");
   if (!s.gear) out.push("gear");
-  if (s.idStatus === "missing") out.push("id");
-  if (c.st.requireSms && s.sms1Status === "missing") out.push("sms1");
+  if (!s.idNumberEnc) out.push("id");
   if (c.st.requireSms && s.sms2Status === "missing") out.push("sms2");
   return out;
 }
@@ -98,10 +102,23 @@ function question(c: Ctx, s: Student, need: Need): OutMsg {
       const lack = [!s.street && "רחוב", !s.houseNumber && "מספר בית", !s.city && "עיר"].filter(Boolean).join(", ");
       return { type: "text", text: have.length ? `רשמתי ${have.join(", ")}. חסר לי: ${lack}.` : "מה הכתובת שלך? רחוב, מספר בית ועיר (משם אאסוף אותך לשיעורים)." };
     }
-    case "gear": return { type: "buttons", text: "על איזה רכב תרצה ללמוד?", buttons: [{ id: "gear:manual", title: "ידני (גיר רגיל)" }, { id: "gear:auto", title: "אוטומט" }] };
-    case "id": return { type: "text", text: "מה מספר תעודת הזהות שלך? אפשר גם לשלוח תמונה של התעודה.\nהפרטים מגיעים רק למורה, לצורך הרישום במשרד התחבורה." };
-    case "sms1": return { type: "text", text: "עכשיו צריך את שני אישורי ה-SMS ממשרד התחבורה.\nשלח צילום מסך של ה-SMS הראשון, שמאשר את הגשת הבקשה לרישיון.\nעוד לא קיבלת? כתוב \"עוד לא\" ואסביר מה עושים." };
-    case "sms2": return { type: "text", text: "ועכשיו צילום מסך של ה-SMS השני, שמאשר שאפשר להתחיל שיעורים מעשיים (מגיע אחרי הצילום ובדיקת העיניים)." };
+    case "gear": return { type: "buttons", text: "על איזה רכב הלימודים?", buttons: [{ id: "gear:manual", title: "ידני (גיר רגיל)" }, { id: "gear:auto", title: "אוטומט" }] };
+    case "birth": return { type: "text", text: BIRTH_Q };
+    case "id": return { type: "text", text: "מה מספר תעודת הזהות שלך? רק המספר, בלי תמונה.\nהמורה צריך אותו לרישום שלך ולספר התלמידים, והוא נשמר מוצפן." };
+    case "sms2": return { type: "text", text: `כמעט סיימנו. ${SMS2_ASK}\nעוד לא קיבלת? כתוב "עוד לא" ואסביר מה עושים.` };
+  }
+}
+
+const BIRTH_Q = "מה תאריך הלידה שלך? למשל 5.3.2010\n(שיעורים מותרים רק מגיל 16 וחצי)";
+const SMS2_ASK = "שלח צילום מסך של ה-SMS השני ממשרד התחבורה, זה שכתוב בו שבדיקות הראייה תקינות ואפשר להתחיל בלימודי הנהיגה המעשיים.";
+const SMS_STEPS = "ככה זה עובד:\n1. מגישים באתר משרד התחבורה בקשה לרישיון והצהרת בריאות, ומקבלים SMS ראשון. הוא עוד לא אישור להתחיל.\n2. מצטלמים ועושים בדיקת ראייה באחת מתחנות הצילום.\n3. מגיע SMS שני: בדיקות הראייה תקינות ואפשר להתחיל בלימודים המעשיים. את זה המורה צריך לראות.\nלא הגיע? מוקד משרד התחבורה הוא 4515*";
+/** Where a ministry message the student pasted puts them. Pasted words are not proof, so a screenshot is still asked for. */
+function smsReply(text: string): string | null {
+  switch (readMinistrySms(text)) {
+    case "first": return "זה ה-SMS הראשון. הוא עוד לא אישור להתחיל שיעורים: עכשיו צריך להצטלם ולעשות בדיקת ראייה, ואז יגיע SMS שני.";
+    case "second": return "מעולה, זה ה-SMS השני 👍 המורה צריך לראות אותו כמו שהגיע, אז שלח לי צילום מסך שלו.";
+    case "other_licence": return "ההודעה הזאת היא לסוג רישיון אחר, לא לרכב פרטי. כדאי לבדוק את הבקשה באתר משרד התחבורה, או במוקד 4515*.";
+    default: return null;
   }
 }
 
@@ -121,39 +138,46 @@ async function registration(c: Ctx, s: Student, text: string, media: Inbound[], 
   const patch: Partial<Student> = {};
   let problem = "";
 
-  // documents sent as pictures
-  for (const m of media) {
-    const target = asking === "sms1" || asking === "sms2" ? asking : s.idStatus === "missing" ? "id" : s.sms1Status === "missing" ? "sms1" : s.sms2Status === "missing" ? "sms2" : asking;
-    const p: Partial<Student> | null = target === "id" ? { idMediaUrl: m.mediaUrl, idStatus: "pending" }
-      : target === "sms1" ? { sms1MediaUrl: m.mediaUrl, sms1Status: "pending" }
-      : target === "sms2" ? { sms2MediaUrl: m.mediaUrl, sms2Status: "pending" } : null;
-    if (p) { Object.assign(s, p); Object.assign(patch, p); }
+  // The only picture the bot needs is the second ministry SMS, and only when it asked for it. It never keeps an ID card.
+  if (media.length) {
+    if (asking === "sms2") Object.assign(patch, { sms2MediaUrl: media.at(-1)!.mediaUrl, sms2Status: "pending" as const });
+    else if (!text) {
+      await setFlow(s, "registering", { asking });
+      await c.text(asking === "id" ? "אין צורך בתמונה של התעודה, ועדיף למחוק אותה מהשיחה. מספיק לכתוב כאן את המספר." : "קיבלתי תמונה, אבל עוד לא הגענו לזה 🙂 קודם עוד פרט אחד:");
+      return asking === "id" ? undefined : c.send(question(c, s, asking));
+    }
   }
 
   const t = norm(text);
   let aiReply: string | null = null;
   if (reply?.startsWith("gear:")) patch.gear = reply.slice(5) as Student["gear"];
   else if (text) {
-    if ((asking === "sms1" || asking === "sms2") && /עוד לא|אין לי|לא קיבלתי|מה זה/.test(t)) {
+    const sms = smsReply(text);
+    if (sms) { await setFlow(s, "registering", { asking }); await c.text(sms); return asking === "sms2" ? undefined : c.send(question(c, s, asking)); }
+    if (asking === "sms2" && /עוד לא|אין לי|לא קיבלתי|מה זה/.test(t)) {
       await setFlow(s, "registering", { asking });
-      return c.text("אין בעיה 🙂 ככה זה עובד:\n1. מגישים באתר משרד התחבורה בקשה לרישיון והצהרת בריאות, ומקבלים SMS ראשון.\n2. מצטלמים ועושים בדיקת עיניים באחת מתחנות הצילום.\n3. מגיע SMS שני שמאשר להתחיל שיעורים מעשיים.\nכשיגיעו, שלח לי צילומי מסך ונמשיך. בינתיים אפשר לשאול אותי כל שאלה.");
+      return c.text(`אין בעיה 🙂 ${SMS_STEPS}\nכשיגיע ה-SMS השני, שלח לי צילום מסך ונמשיך. בינתיים אפשר לשאול אותי כל שאלה.`);
     }
+    // A birth date is read by code, never by the AI, and read back to them.
+    const birth = asking === "birth" || !s.birthDate ? parseBirthDate(text, c.now.toISODate()!) : null;
+    if (birth) patch.birthDate = birth;
+    else if (asking === "birth" && /\d/.test(text)) problem = "לא הצלחתי לקרוא את התאריך. אפשר לכתוב אותו ככה: יום.חודש.שנה, למשל 5.3.2010";
     // ID numbers are checked by code (check digit), never by the AI
-    // A 10-digit answer that starts with 0 is a 9-digit ID with an extra leading zero (a real case: "0329817704").
-    let digits = text.replace(/[\s-]/g, "").match(/\d{5,12}/)?.[0];
+    // A 10-digit answer that starts with 0 is a 9-digit ID with an extra leading zero (a real case).
+    let digits = birth ? undefined : text.replace(/[\s-]/g, "").match(/\d{5,12}/)?.[0];
     if (asking === "id" && digits && digits.length > 9 && digits.replace(/^0+/, "").length <= 9) digits = digits.replace(/^0+/, "");
-    if (!digits && asking === "id" && /^\d{1,4}$/.test(text.replace(/[\s-]/g, ""))) problem = "מספר תעודת זהות הוא 9 ספרות (כולל ספרת הביקורת). אפשר לבדוק ולשלוח שוב, או לשלוח תמונה של התעודה.";
+    if (!digits && asking === "id" && /^\d{1,4}$/.test(text.replace(/[\s-]/g, ""))) problem = "מספר תעודת זהות הוא 9 ספרות (כולל ספרת הביקורת). אפשר לבדוק ולשלוח שוב.";
     const setId = (d: string) => {
       if (validIsraeliId(d)) Object.assign(patch, { idNumberEnc: encryptId(d.padStart(9, "0")), idLast4: d.slice(-4), idStatus: "pending" as const });
       else if (asking === "id") problem = d.length > 9
-        ? "מספר תעודת זהות הוא עד 9 ספרות, כולל ספרת הביקורת. אפשר לבדוק ולשלוח שוב, או לשלוח תמונה של התעודה."
-        : "מספר תעודת הזהות לא נראה תקין (ספרת הביקורת לא מתאימה). אפשר לבדוק ולשלוח שוב, או לשלוח תמונה של התעודה.";
+        ? "מספר תעודת זהות הוא עד 9 ספרות, כולל ספרת הביקורת. אפשר לבדוק ולשלוח שוב."
+        : "מספר תעודת הזהות לא נראה תקין (ספרת הביקורת לא מתאימה). אפשר לבדוק ולשלוח שוב.";
     };
     if (digits && (asking === "id" || digits.length === 9)) setId(digits);
 
     // Free text: the AI reads it in context (names, address, questions, worries); code checks every field.
     let r: RegFields | null = null;
-    if (drivingAiOn(c.b) && !/^[\d\s-]+$/.test(text.trim())) {
+    if (drivingAiOn(c.b) && !birth && !/^[\d\s./-]+$/.test(text.trim())) {
       r = await aiRegistration(c.b, text, { asking: ASKING[asking], have: haveText(s), history: await transcript(c.conv.id, { in: "תלמיד", out: "עוזר" }) });
     }
     if (r) {
@@ -192,6 +216,7 @@ async function registration(c: Ctx, s: Student, text: string, media: Inbound[], 
   if (problem) return c.text(problem);
 
   const left = missing(c, s);
+  if (patch.birthDate) await birthNote(c, s);
   if (aiReply) await c.text(aiReply);
   if (!left.length) return finishRegistration(c, s);
   if (!aiReply && !justWelcomed && left[0] === asking && !Object.keys(patch).length && (text || media.length)) await c.text("לא הצלחתי להבין 🙈");
@@ -199,35 +224,54 @@ async function registration(c: Ctx, s: Student, text: string, media: Inbound[], 
   return c.send(question(c, s, left[0]));
 }
 
+/** Reads the date back, and says at once when lessons may start if that is still ahead. */
+async function birthNote(c: Ctx, s: Student) {
+  const from = addMonths(s.birthDate!, LESSON_AGE_MONTHS);
+  return c.text(`רשמתי תאריך לידה ${showDate(s.birthDate!)}.${from > c.now.toISODate()! ? ` לפי החוק אפשר להתחיל שיעורים מגיל 16 וחצי, אז אצלך זה מ-${showDate(from)}. אפשר להשלים את ההרשמה כבר עכשיו.` : ""}`);
+}
+
 const ASKING: Record<Need, string> = {
   first_name: "the student's first and last name", last_name: "the student's last name",
   address: "home address (street, house number, city) for pickups", gear: "manual or automatic car",
-  id: "Israeli ID number (or a photo of the ID card)", sms1: "a screenshot of the first SMS from the Ministry of Transport",
-  sms2: "a screenshot of the second SMS from the Ministry of Transport",
+  birth: "date of birth", id: "Israeli ID number",
+  sms2: "a screenshot of the second SMS from the Ministry of Transport (eye test fine, practical lessons may begin)",
 };
 const haveText = (s: Student) => [s.firstName && `first name ${s.firstName}`, s.lastName && `last name ${s.lastName}`,
-  s.street && `street ${s.street} ${s.houseNumber}`, s.city && `city ${s.city}`, s.gear && `gear ${s.gear}`, s.idStatus !== "missing" && "ID"].filter(Boolean).join(", ");
+  s.street && `street ${s.street} ${s.houseNumber}`, s.city && `city ${s.city}`, s.gear && `gear ${s.gear}`, s.birthDate && "birth date", s.idNumberEnc && "ID"].filter(Boolean).join(", ");
 
 async function finishRegistration(c: Ctx, s: Student) {
   await setFlow(s, "idle");
   const needApproval = c.st.requireApproval;
   await saveStudent(s, { status: needApproval ? "pending_approval" : "active" });
   const gear = s.gear === "auto" ? "אוטומט" : "ידני";
-  const docs = [`ת״ז: ${s.idLast4 ? `מסתיימת ב-${s.idLast4}` : ""}${s.idMediaUrl ? " (תמונה מצורפת)" : ""}`];
-  if (c.st.requireSms) docs.push("שני אישורי SMS: צילומי מסך מצורפים");
   const name = fullName(s);
-  const text = `תלמיד חדש נרשם 🆕\n${name}, ${s.phone}\n${s.street} ${s.houseNumber}, ${s.city}\nרכב: ${gear}\n${docs.join("\n")}\n\n${needApproval ? `לאישור כתוב: אשר ${name}\nלדחייה: דחה ${name} <סיבה>` : "התלמיד יכול לקבוע שיעורים."}`;
+  const from = addMonths(s.birthDate!, LESSON_AGE_MONTHS);
+  const young = from > c.now.toISODate()!;
+  const text = `תלמיד חדש נרשם 🆕\n${name}, ${s.phone}\n${s.street} ${s.houseNumber}, ${s.city}\nתאריך לידה: ${showDate(s.birthDate!)}${young ? ` ⚠️ שיעורים רק מ-${showDate(from)}` : ""}\nרכב: ${gear}\nת״ז: מסתיימת ב-${s.idLast4}\n${s.sms2MediaUrl ? "SMS שני: צילום מסך מצורף, צריך שתבדוק אותו" : "SMS שני ממשרד התחבורה: עוד לא התקבל"}\n\n${needApproval ? `לאישור כתוב: אשר ${name}\nלדחייה: דחה ${name} <סיבה>` : `לפני השיעור הראשון צריך שתראה את ה-SMS השני. אחרי שראית כתוב: ראיתי SMS של ${name}`}`;
   await alertInstructor(c.b, text);
-  for (const [url, label] of [[s.idMediaUrl, "ת״ז"], [s.sms1MediaUrl, "SMS ראשון"], [s.sms2MediaUrl, "SMS שני"]] as const) {
-    if (url) await alertInstructor(c.b, { type: "image", link: url, caption: `${label}: ${name}`, text: `${label}: ${name}` });
-  }
-  if (!needApproval) return c.buttons(`תודה ${s.firstName}, ההרשמה הושלמה ✅\nרוצה לקבוע שיעור ראשון?`, [{ id: "act:book", title: "לקבוע שיעור" }, { id: "act:later", title: "אחר כך" }]);
+  if (s.sms2MediaUrl) await alertInstructor(c.b, { type: "image", link: s.sms2MediaUrl, caption: `SMS שני: ${name}`, text: `SMS שני: ${name}` });
+  if (!needApproval) return c.text(`תודה ${s.firstName}, ההרשמה הושלמה ✅\nאחרי שהמורה יראה את ה-SMS ממשרד התחבורה אעדכן אותך, ואז נקבע שיעור ראשון.`);
   return c.text(`תודה ${s.firstName}! ✅ קיבלתי את כל הפרטים.\nהמורה יעבור עליהם, ואעדכן אותך כאן ברגע שתאושר. אז נוכל לקבוע שיעור ראשון.`);
 }
 
+/**
+ * A picture from a student who is already registered. While the ministry message is still open it is filed as that, and the
+ * instructor decides what it shows. Any other picture just goes to him.
+ */
+async function passPicture(c: Ctx, s: Student, media: Inbound[]) {
+  const name = fullName(s) || s.phone;
+  const open = !s.medicalSeenAt && s.status !== "passed";
+  if (open && media.at(-1)?.mediaUrl) await saveStudent(s, { sms2MediaUrl: media.at(-1)!.mediaUrl, sms2Status: "pending" });
+  for (const m of media) if (m.mediaUrl) await alertInstructor(c.b, { type: "image", link: m.mediaUrl, caption: `מ-${name}`, text: `תמונה מ-${name}` });
+  if (open) await alertInstructor(c.b, sawQuestion(s));
+  else await alertInstructor(c.b, `${name} שלח תמונה.`);
+  return c.text("קיבלתי, תודה. העברתי למורה 👍");
+}
+
 async function pendingApproval(c: Ctx, s: Student, text: string, media: Inbound[]) {
-  if (media.length) return c.text("קיבלתי, תודה. העברתי למורה 👍").then(() => alertInstructor(c.b, `${fullName(s)} שלח קובץ נוסף בזמן שהוא ממתין לאישור.`))
-    .then(async () => { for (const m of media) if (m.mediaUrl) await alertInstructor(c.b, { type: "image", link: m.mediaUrl, caption: fullName(s), text: fullName(s) }); });
+  if (media.length) return passPicture(c, s, media);
+  const sms = text ? smsReply(text) : null;
+  if (sms) return c.text(sms);
   if (text && drivingAiOn(c.b)) {
     const r = await aiStudentIntent(c.b, text, c.now, await studentContext(c, s, "the student finished registering and is WAITING for the instructor to approve; lessons cannot be booked yet"));
     if (r?.intent === "question" && r.reply) return c.text(r.reply + "\n\n(הפרטים שלך אצל המורה לאישור, אעדכן ברגע שיאושרו.)");
@@ -295,14 +339,17 @@ async function menu(c: Ctx, s: Student) {
   ]);
 }
 
-async function active(c: Ctx, s: Student, text: string, reply?: string) {
+async function active(c: Ctx, s: Student, text: string, reply?: string, media: Inbound[] = []) {
   const t = norm(text);
+  if (media.length) { await passPicture(c, s, media); if (!text && !reply) return; }
   // taps on buttons and list rows
   if (reply) {
     const fd = (s.flow?.data ?? {}) as BookData;
+    if (reply.startsWith("terms:ok:")) return termsAccepted(c, s, reply.slice(9));
+    if (reply === "terms:ask") { await setFlow(s, "idle"); return humanHandoff(c, s, "יש לי שאלה על התנאים"); }
     if (reply.startsWith("menu:")) return handleMenuReply(c, s, reply);
     if (reply === "act:book") return booking(c, s, {});
-    if (reply === "act:later") { await setFlow(s, "idle"); return c.text("אין בעיה. כשתרצה, פשוט כתוב לי מתי נוח לך 🙂"); }
+    if (reply === "act:later") { await setFlow(s, "idle"); return c.text("אין בעיה. כשמתאים, פשוט כתוב לי מתי נוח לך 🙂"); }
     if (reply === "act:other") return booking(c, s, { moveFrom: fd.moveFrom, units: fd.units });
     // Day and slot rows carry the lesson length and the lesson being moved, so a late tap (after the flow expired)
     // still books the right length and moves instead of adding a second lesson.
@@ -323,6 +370,24 @@ async function active(c: Ctx, s: Student, text: string, reply?: string) {
     if (reply.startsWith("rem:no:")) return cancelLesson(c, s, reply.slice(7));
   }
   if (!t) return c.text("קיבלתי 👍");
+
+  const sms = s.medicalSeenAt ? null : smsReply(text);
+  if (sms) return c.text(sms);
+  // the two things the student can settle alone on the way to a first lesson
+  if (s.flow?.flow === "confirm" && s.flow.data.ask === "birth") {
+    const birth = parseBirthDate(text, c.now.toISODate()!);
+    if (birth) {
+      const wish = (s.flow.data.wish ?? {}) as BookData;
+      await saveStudent(s, { birthDate: birth });
+      await birthNote(c, s);
+      return booking(c, s, wish);
+    }
+    if (/^[\d\s./-]+$/.test(text.trim())) return c.text("לא הצלחתי לקרוא את התאריך. אפשר לכתוב אותו ככה: יום.חודש.שנה, למשל 5.3.2010");
+  }
+  if (s.flow?.flow === "confirm" && s.flow.data.ask === "terms") {
+    if (acceptsTerms(text)) return termsAccepted(c, s, s.flow.data.version as string);
+    if (/^לא( |$)|תנאי|למה|\?/.test(text.trim())) return humanHandoff(c, s, `לגבי התנאים: ${text}`);
+  }
 
   // a plain yes/no to the question the bot just asked
   if (s.flow?.flow === "cancelling" && /^(כן|לבטל|בטל)/.test(t) && s.flow.data.lessonId) return cancelLesson(c, s, s.flow.data.lessonId as string);
@@ -370,7 +435,7 @@ async function act(c: Ctx, s: Student, ai: StudentIntent, text: string): Promise
     case "question": return ai.reply ? c.text(ai.reply) : humanHandoff(c, s, text);
     case "human": return humanHandoff(c, s, text);
     case "smalltalk": return c.text(ai.reply || (/תודה/.test(t) ? "בכיף! 🙂" : `היי ${s.firstName}! 👋 אפשר לכתוב לי מתי נוח לך לשיעור, לבטל או להזיז שיעור, או לשאול כמה נשאר לשלם.`));
-    case "decline": await setFlow(s, "idle"); return c.text(ai.reply || "אין בעיה 🙂 כשתרצה, פשוט כתוב לי.");
+    case "decline": await setFlow(s, "idle"); return c.text(ai.reply || "אין בעיה 🙂 כשמתאים, פשוט כתוב לי.");
     default: {
       // "unclear": the rules may still know it (a price, a policy); otherwise the AI's one clarifying question, or the menu.
       const known = staticIntent(t);
@@ -417,7 +482,7 @@ async function activeStatic(c: Ctx, s: Student, text: string) {
       if (onDay.length === 1) return confirmCancel(c, s, onDay[0]);
       return cancelFlow(c, s);
     }
-    case "decline": await setFlow(s, "idle"); return c.text("אין בעיה 🙂 כשתרצה, פשוט כתוב לי.");
+    case "decline": await setFlow(s, "idle"); return c.text("אין בעיה 🙂 כשמתאים, פשוט כתוב לי.");
     case "balance": return balanceReply(c, s);
     case "next_lesson": return nextLessons(c, s);
     case "lesson_count": return lessonCount(c, s);
@@ -472,12 +537,60 @@ async function startMove(c: Ctx, s: Student, lessonId: string, wish: BookData) {
   const db = await getDb();
   const [l] = await db.select().from(schema.lessons).where(and(eq(schema.lessons.id, lessonId), eq(schema.lessons.studentId, s.id))).limit(1);
   if (!l || l.status !== "booked" || l.startAt < new Date()) { await setFlow(s, "idle"); return c.text("השיעור הזה כבר לא פעיל."); }
+  if (l.kind !== "lesson") return testIsHis(c, s, l, "להזיז");
   if ((l.startAt.getTime() - Date.now()) / 3600_000 < c.st.cancelMinHours) {
     await setFlow(s, "idle");
     await alertInstructor(c.b, `${fullName(s)} ביקש להזיז את השיעור ב${c.fmtLesson(l)} (פחות מ-${c.st.cancelMinHours} שעות לפני).`);
     return c.text(`אי אפשר להזיז לבד פחות מ-${c.st.cancelMinHours} שעות לפני השיעור. העברתי את הבקשה למורה, והוא יחזור אליך 🙏`);
   }
   return booking(c, s, { ...wish, units: wish.units ?? l.units, moveFrom: l.id });
+}
+
+// ---------- before the first lesson ----------
+/** Asks for the one thing that is missing, or explains what is being waited for. The wish is kept, so they don't start over. */
+async function notCleared(c: Ctx, s: Student, no: Extract<ReturnType<typeof clearedOn>, { ok: false }>, wish: BookData): Promise<unknown> {
+  const has = (code: string) => no.blockers.some((b) => b.code === code);
+  if (has("birth_missing")) { await setFlow(s, "confirm", { ask: "birth", wish }); return c.text(no.forStudent); }
+  if (has("too_young")) { await setFlow(s, "idle"); return c.text(no.forStudent); }
+  if (has("medical_missing")) {
+    await setFlow(s, "idle");
+    const waiting = s.sms2Status === "pending";
+    await c.text(waiting ? "ה-SMS ששלחת אצל המורה, והוא עוד לא סימן שבדק אותו. אעדכן אותך כשיסמן, ואז נקבע שיעור ראשון." : `${no.forStudent}\n${SMS2_ASK}`);
+    if (waiting && !(await remindedToday(c, s))) { await logEvent(c.b.id, "info", "sms_waiting", `${fullName(s)} מחכה שהמורה יבדוק את ה-SMS`, { sid: s.id }); return alertInstructor(c.b, sawQuestion(s)); }
+    return;
+  }
+  if (no.blockers.every((b) => b.code === "terms_missing")) return sendTerms(c, s, wish);
+  await setFlow(s, "idle");
+  await alertInstructor(c.b, `${fullName(s)} רוצה לקבוע שיעור, ועוד אי אפשר:\n${no.forInstructor}`);
+  return c.text(no.forStudent);
+}
+async function remindedToday(c: Ctx, s: Student) {
+  const db = await getDb();
+  const rows = await db.select({ data: schema.events.data }).from(schema.events).where(and(eq(schema.events.businessId, c.b.id), eq(schema.events.type, "sms_waiting"), gt(schema.events.createdAt, new Date(Date.now() - 20 * 3600_000))));
+  return rows.some((r) => r.data?.sid === s.id);
+}
+/** His terms, word for word as he saved them. The button carries the version, so an old button can't accept a new text. */
+export async function sendTerms(c: Ctx, s: Student, wish: BookData = {}) {
+  const version = termsVersionOf(c.st.termsText)!;
+  await setFlow(s, "confirm", { ask: "terms", version, wish });
+  await c.text(`התנאים של ${c.b.name}:\n\n${c.st.termsText.trim()}`);
+  return c.buttons("קראת ואפשר להתחיל?", [{ id: `terms:ok:${version}`, title: "קראתי ומאשר/ת" }, { id: "terms:ask", title: "יש לי שאלה" }]);
+}
+async function termsAccepted(c: Ctx, s: Student, version: string) {
+  const now = termsVersionOf(c.st.termsText);
+  // the time they asked for before they read the terms, so they don't ask again
+  const wish = (s.flow?.flow === "confirm" && s.flow.data.ask === "terms" ? s.flow.data.wish ?? {} : {}) as BookData;
+  if (!now) { await setFlow(s, "idle"); return booking(c, s, wish); }
+  if (version !== now) { await c.text("המורה עדכן את התנאים בינתיים, אז צריך לאשר את הנוסח החדש:"); return sendTerms(c, s, wish); }
+  if (s.termsVersion !== now) {
+    await saveStudent(s, { termsVersion: now, termsAcceptedAt: new Date() });
+    // the exact text they accepted, kept with the time
+    await logEvent(c.b.id, "info", "terms_accepted", `${fullName(s)} אישר את התנאים`, { sid: s.id, version: now, text: c.st.termsText.trim() });
+    await alertInstructor(c.b, `${fullName(s)} קרא/ה ואישר/ה את התנאים ✅`);
+  }
+  await setFlow(s, "idle");
+  await c.text("תודה, רשמתי שאישרת ✅");
+  return booking(c, s, wish);
 }
 
 // ---------- booking ----------
@@ -531,6 +644,11 @@ async function booking(c: Ctx, s: Student, dIn: BookData): Promise<unknown> {
     return c.text(`יש לך כבר שיעור ב${DAY_WORD(d.date, c.tz)}, ואפשר שיעור אחד ביום. איזה יום אחר נוח לך?`);
   }
   if (rule === "notActive") return c.text("עוד אי אפשר לקבוע שיעור, הפרטים שלך אצל המורה לאישור ⏳");
+  // May they drive at all, and from when? Asked before any time is offered. bookLesson asks again when it books.
+  const had = await hadLesson(s.id);
+  const now = clearedOn(c.b, s, d.date ?? today, had);
+  const may = now.ok || d.date ? now : clearedOn(c.b, s, lastDay, had); // no day yet: enough that some day in reach is allowed
+  if (!may.ok) return notCleared(c, s, may, { date: d.date, time: d.time, after: d.after, before: d.before, dayPart: d.dayPart, units: d.units, moveFrom: d.moveFrom });
 
   const range = d.dayPart ? DAY_PARTS[d.dayPart] : null;
   const fits = (slots: string[]) => slots.filter((t) => (!d.after || t >= d.after) && (!d.before || t < d.before) && (!range || (t >= range[0] && t < range[1])));
@@ -554,6 +672,7 @@ async function booking(c: Ctx, s: Student, dIn: BookData): Promise<unknown> {
       if (st.notifyOnBooking) await alertInstructor(c.b, `שיעור חדש 📅 ${fullName(s)}: ${c.fmtLesson(r.lesson)}`);
       return;
     }
+    if (r.reason === "blocked") { const no = clearedOn(c.b, s, d.date, had); return no.ok ? c.text(r.forStudent) : notCleared(c, s, no, d); }
     const all = await slotsOn(c.b, d.date, units, c.now, d.moveFrom);
     const near = [...all].sort((a, b) => Math.abs(toMin(a) - toMin(d.time!)) - Math.abs(toMin(b) - toMin(d.time!))).slice(0, 6).sort();
     const closed = hoursFor(c.b, d.date).closedReason;
@@ -587,7 +706,7 @@ async function booking(c: Ctx, s: Student, dIn: BookData): Promise<unknown> {
 
   // Days that have free time the student can take: not a day they already have their lesson(s) on.
   const full = await fullDays(c.b, s, d.moveFrom);
-  const open = (await openDays(c.b, units, c.now, 30, d.moveFrom)).filter((x) => !full.has(x.date));
+  const open = (await openDays(c.b, units, c.now, 30, d.moveFrom)).filter((x) => !full.has(x.date) && clearedOn(c.b, s, x.date, had).ok);
   const days = open.map((x) => ({ ...x, slots: fits(x.slots) })).filter((x) => x.slots.length);
   // Nothing in the range they asked ("לפני 7", "בערב") but other times are free: say so and offer those.
   if (!days.length && open.length && (d.after || d.before || d.dayPart)) {
@@ -641,15 +760,28 @@ async function cancelFlow(c: Ctx, s: Student) {
   }), { id: "keep", title: "לא לבטל" }]);
 }
 
+/** A test is booked at the ministry, and a missed one costs the student the fee: the bot never moves or cancels it. */
+async function testIsHis(c: Ctx, s: Student, l: Lesson, verb: string) {
+  await setFlow(s, "idle");
+  await alertInstructor(c.b, `⚠️ ${fullName(s)} ביקש ${verb} ${c.fmtLesson(l)}. לא שיניתי כלום, זה אצלך.`);
+  return c.text(`${kindLabel(l)} אי אפשר ${verb} דרכי, והוא עדיין קבוע. העברתי למורה, והוא יחזור אליך 🙏`);
+}
+
 async function cancelLesson(c: Ctx, s: Student, lessonId: string) {
   const db = await getDb();
   const [l] = await db.select().from(schema.lessons).where(and(eq(schema.lessons.id, lessonId), eq(schema.lessons.studentId, s.id))).limit(1);
   await setFlow(s, "idle");
   if (!l || l.status !== "booked" || l.startAt < new Date()) return c.text("השיעור הזה כבר לא פעיל.");
+  if (l.kind !== "lesson") return testIsHis(c, s, l, "לבטל");
   const hoursLeft = (l.startAt.getTime() - Date.now()) / 3600_000;
   if (hoursLeft < c.st.cancelMinHours) {
-    await alertInstructor(c.b, `${fullName(s)} ביקש לבטל את השיעור ב${c.fmtLesson(l)} (פחות מ-${c.st.cancelMinHours} שעות לפני). לביטול: בטל ל${fullName(s)} ${DateTime.fromJSDate(l.startAt, { zone: c.tz }).toFormat("d/M")}`);
-    return c.text(`אי אפשר לבטל לבד פחות מ-${c.st.cancelMinHours} שעות לפני השיעור. העברתי את הבקשה למורה, והוא יחזור אליך 🙏`);
+    const full = lessonPrice(l);
+    const charge = c.st.lateCancelCharge === "full" ? full : c.st.lateCancelCharge === "half" ? Math.round(full / 2) : 0;
+    await alertInstructor(c.b, { type: "buttons", text: `${fullName(s)} ביקש לבטל את השיעור ב${c.fmtLesson(l)}, פחות מ-${c.st.cancelMinHours} שעות לפני.`, buttons: [
+      { id: `late:${l.id}:rule`, title: c.st.lateCancelCharge === "ask" ? "לבטל ולשאול חיוב" : charge ? `לבטל, חיוב ${charge} ₪` : "לבטל בלי חיוב" },
+      ...(charge || c.st.lateCancelCharge === "ask" ? [{ id: `late:${l.id}:free`, title: "לבטל בלי חיוב" }] : []), { id: `late:${l.id}:keep`, title: "השיעור נשאר" },
+    ] });
+    return c.text(`אי אפשר לבטל לבד פחות מ-${c.st.cancelMinHours} שעות לפני השיעור. העברתי את הבקשה למורה, והשיעור נשאר קבוע עד שהוא יחליט 🙏`);
   }
   await db.update(schema.lessons).set({ status: "cancelled", cancelledAt: new Date(), cancelledBy: "student" }).where(eq(schema.lessons.id, l.id));
   await c.buttons(`השיעור ב${c.fmtLesson(l)} בוטל ✅\nלקבוע מועד אחר?`, [{ id: "act:book", title: "לקבוע מועד אחר" }, { id: "act:later", title: "לא עכשיו" }]);
@@ -660,7 +792,7 @@ async function cancelLesson(c: Ctx, s: Student, lessonId: string) {
 async function balanceReply(c: Ctx, s: Student) {
   const bal = await balanceOf(s.id);
   if (bal.balance <= 0) return c.text(bal.balance === 0 ? `אין לך חוב פתוח 👌 (${bal.lessons} שיעורים, שולם ${nis(bal.paid)})` : `יש לך זכות של ${nis(-bal.balance)} 👌`);
-  return c.text(`היתרה לתשלום: ${nis(bal.balance)}\nשיעורים שהתקיימו: ${bal.units} (${nis(bal.charged)})\nשולם עד היום: ${nis(bal.paid)}`);
+  return c.text(`היתרה לתשלום: ${nis(bal.balance)}\nשיעורים שהתקיימו: ${bal.units} (${nis(bal.charged)})\nשולם עד היום: ${nis(bal.paid)}${bal.waitingLessons ? `\n(${bal.waitingLessons === 1 ? "שיעור אחד מתוכם עוד מחכה" : `${bal.waitingLessons} מהשיעורים עוד מחכים`} לאישור של המורה)` : ""}`);
 }
 async function nextLessons(c: Ctx, s: Student) {
   const list = await upcomingLessons(s.id, 5);
@@ -671,7 +803,8 @@ async function lessonCount(c: Ctx, s: Student) {
   const bal = await balanceOf(s.id);
   const total = lessonsTowardTest(s, bal, c.st);
   const need = c.st.minLessonsForTest;
-  return c.text(`עשית ${total} שיעורים${s.priorLessons ? ` (כולל ${s.priorLessons} אצל מורה קודם)` : ""}.\n${total >= need ? `עברת את המינימום של ${need} שיעורים ✅ המורה יחליט מתי מוכנים לטסט.` : `עד המינימום לטסט (${need}) נשארו ${need - total}.`}`);
+  const wait = bal.waitingLessons ? `\nעוד ${bal.waitingLessons === 1 ? "שיעור אחד מחכה" : `${bal.waitingLessons} שיעורים מחכים`} לאישור של המורה ועוד לא ${bal.waitingLessons === 1 ? "נספר" : "נספרו"}.` : "";
+  return c.text(`נספרו לך ${total} שיעורים${s.priorLessons ? ` (כולל ${s.priorLessons} אצל מורה קודם)` : ""}.${wait}\n${total >= need ? `זה המינימום (${need}), אבל רוב התלמידים צריכים יותר. המורה מחליט מתי ניגשים לטסט.` : `עד המינימום לטסט (${need}) נשארו ${need - total}.`}`);
 }
 async function humanHandoff(c: Ctx, s: Student, text: string) {
   await alertInstructor(c.b, `${fullName(s) || s.phone} רוצה לדבר איתך${text ? `:\n"${text.slice(0, 300)}"` : "."}`);

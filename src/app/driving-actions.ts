@@ -6,7 +6,9 @@ import { redirect } from "next/navigation";
 import { getDb, schema } from "@/db";
 import type { Student } from "@/db/schema";
 import { bookLesson, encryptId, fullName, normPhone, settingsOf, validIsraeliId } from "@/driving/core";
+import { approvedMessage } from "@/driving/messages";
 import { messageStudent } from "@/driving/notify";
+import { validDate } from "@/driving/readiness";
 import { drivingSettings, type Charge, type DrivingSettings } from "@/driving/settings";
 import { requireBusiness } from "@/lib/auth";
 import { logEvent } from "@/lib/log";
@@ -19,6 +21,10 @@ const n = (f: FormData, k: string, min: number, max: number, def: number) => {
 function back(path: string, kind: "ok" | "error", msg: string): never {
   redirect(`${path}${path.includes("?") ? "&" : "?"}${kind}=${encodeURIComponent(msg)}`);
 }
+/** A date field: a real date or nothing. */
+const day = (f: FormData, k: string) => (validDate(s(f, k)) ? s(f, k) : null);
+/** A checkbox that means "I marked it": keeps the first time it was marked. */
+const marked = (f: FormData, k: string, old: Date | null) => (f.get(k) ? old ?? new Date() : null);
 const isUuid = (v: string) => /^[0-9a-f-]{36}$/i.test(v);
 const nis = (x: number) => `${x.toLocaleString("he-IL")} ₪`;
 
@@ -38,7 +44,9 @@ export async function addStudentAction(bid: string, f: FormData) {
   const [created] = await db.insert(schema.students).values({
     businessId: bid, phone, firstName: s(f, "firstName"), lastName: s(f, "lastName"), street: s(f, "street"), houseNumber: s(f, "houseNumber"),
     city: s(f, "city"), gear: (s(f, "gear") as Student["gear"]) || "", priorLessons: n(f, "priorLessons", 0, 200, 0),
-    status: "active", idStatus: "approved", sms1Status: "approved", sms2Status: "approved", welcomedAt: new Date(),
+    // Added by hand = accepted by him. What he didn't mark stays open, and blocks a lesson until he does.
+    birthDate: day(f, "birthDate"), medicalSeenAt: f.get("medicalSeen") ? new Date() : null, sms2Status: f.get("medicalSeen") ? "approved" : "missing",
+    status: "active", welcomedAt: new Date(),
   }).onConflictDoNothing().returning();
   if (!created) back(`/b/${bid}/students`, "error", "כבר קיים תלמיד עם המספר הזה");
   redirect(`/b/${bid}/students/${created.id}?ok=${encodeURIComponent("התלמיד נוסף")}`);
@@ -52,7 +60,10 @@ export async function saveStudentAction(bid: string, sid: string, f: FormData) {
   const patch: Partial<Student> = {
     firstName: s(f, "firstName"), lastName: s(f, "lastName"), street: s(f, "street"), houseNumber: s(f, "houseNumber"), city: s(f, "city"),
     gear: (s(f, "gear") as Student["gear"]) || "", priorLessons: n(f, "priorLessons", 0, 200, 0), pickup: s(f, "pickup"), notes: s(f, "notes").slice(0, 2000),
-    testDate: s(f, "testDate") || null,
+    testDate: day(f, "testDate"), birthDate: day(f, "birthDate"), medicalDate: day(f, "medicalDate"), theoryDate: day(f, "theoryDate"),
+    medicalSeenAt: marked(f, "medicalSeen", st.medicalSeenAt), schoolRegisteredAt: marked(f, "registered", st.schoolRegisteredAt),
+    internalTestPassedAt: marked(f, "internalPassed", st.internalTestPassedAt), feePaidAt: marked(f, "feePaid", st.feePaidAt),
+    topics: settingsOf((await requireBusiness(bid)).business).topics.filter((x) => f.getAll("topic").includes(x)),
   };
   const idn = s(f, "idNumber").replace(/\D/g, "");
   if (idn) {
@@ -75,12 +86,15 @@ export async function decideStudentAction(bid: string, sid: string, approve: boo
   const cfg = settingsOf(b);
   const reason = s(f, "reason");
   if (approve) {
+    // Approving without having seen the ministry message is not possible from here either.
+    if (!st.medicalSeenAt && !f.get("medicalSeen")) back(`/b/${bid}/students/${sid}`, "error", "לפני אישור צריך לסמן שראית את ה-SMS השני, ושהוא של התלמיד הזה");
+    const seen = st.medicalSeenAt ?? new Date();
+    Object.assign(st, { status: "active", medicalSeenAt: seen });
     await db.update(schema.students).set({
-      status: "active", idStatus: st.idStatus === "missing" ? "missing" : "approved", sms1Status: st.sms1Status === "missing" ? "missing" : "approved",
-      sms2Status: st.sms2Status === "missing" ? "missing" : "approved", idMediaUrl: null, sms1MediaUrl: null, sms2MediaUrl: null, rejectReason: "",
+      status: "active", medicalSeenAt: seen, idStatus: st.idNumberEnc ? "approved" : "missing", sms2Status: "approved", idMediaUrl: null, sms1MediaUrl: null, sms2MediaUrl: null, rejectReason: "",
     }).where(eq(schema.students.id, sid));
-    await messageStudent(b, st, { type: "buttons", text: `מעולה ${st.firstName}, אושרת ✅\nאפשר לקבוע שיעור ראשון. מתי נוח לך?`, buttons: [{ id: "act:book", title: "לקבוע שיעור" }, { id: "act:later", title: "אחר כך" }] },
-      { name: cfg.templates.studentNotice, params: [st.firstName, "ההרשמה אושרה, אפשר לקבוע שיעור ראשון"] });
+    const m = approvedMessage(b, st);
+    await messageStudent(b, st, m.out, { name: cfg.templates.studentNotice, params: [st.firstName, m.short] });
   } else {
     await db.update(schema.students).set({
       status: "rejected", rejectReason: reason, idStatus: st.idStatus === "pending" ? "missing" : st.idStatus, sms1Status: st.sms1Status === "pending" ? "missing" : st.sms1Status,
@@ -104,8 +118,11 @@ export async function addLessonAction(bid: string, f: FormData) {
   const cfg = settingsOf(business);
   const units = Math.round(Number(s(f, "units") || "1") * 100);
   const fixed = s(f, "fixedPrice") ? n(f, "fixedPrice", 0, 10000, 0) : kind === "internal_test" ? cfg.internalTestPrice : kind === "external_test" ? cfg.externalTestPrice : null;
-  const r = await bookLesson(business, { student: st, dateISO: date, time, units: Math.max(25, units), source: "dashboard", kind, fixedPrice: fixed, pickup: s(f, "pickup"), ignoreHours: true });
+  const r = await bookLesson(business, { student: st, dateISO: date, time, units: Math.max(25, units), source: "dashboard", kind, fixedPrice: fixed, pickup: s(f, "pickup"), ignoreHours: true, allowGaps: !!f.get("allowGaps") });
+  if (!r.ok && r.reason === "blocked") back(back2, "error", `לא נקבע, עוד אסור: ${r.blockers.map((x) => x.instructor).join(" · ")}`);
+  if (!r.ok && r.reason === "gaps") back(back2, "error", `לא נקבע. לפני טסט חסר: ${r.blockers.map((x) => x.instructor).join(" · ")}. כדי לקבוע בכל זאת צריך לסמן את התיבה בטופס`);
   if (!r.ok) back(back2, "error", "השעה הזאת מתנגשת עם שיעור או חסימה");
+  if (kind === "external_test") await (await getDb()).update(schema.students).set({ testDate: date }).where(eq(schema.students.id, st.id));
   if (f.get("notify")) {
     const d = DateTime.fromISO(`${date}T${time}`, { zone: business.timezone });
     const label = kind === "lesson" ? "שיעור" : kind === "internal_test" ? "טסט פנימי" : "טסט";
@@ -131,9 +148,9 @@ export async function lessonStatusAction(bid: string, lessonId: string, f: FormD
         { name: settingsOf(business).templates.studentNotice, params: [st.firstName, `השיעור ב-${d.toFormat("d/M")} בשעה ${d.toFormat("HH:mm")} בוטל`] });
     }
   } else if (action === "no_show") {
-    await db.update(schema.lessons).set({ status: "no_show", charge: n(f, "charge", 0, 10000, full) }).where(eq(schema.lessons.id, l.id));
+    await db.update(schema.lessons).set({ status: "no_show", confirmedAt: null, charge: n(f, "charge", 0, 10000, full) }).where(eq(schema.lessons.id, l.id));
   } else if (action === "completed") {
-    await db.update(schema.lessons).set({ status: "completed", charge: null }).where(eq(schema.lessons.id, l.id));
+    await db.update(schema.lessons).set({ status: "completed", charge: null, confirmedAt: l.endAt <= new Date() ? new Date() : null }).where(eq(schema.lessons.id, l.id));
   } else if (action === "charge") {
     await db.update(schema.lessons).set({ charge: n(f, "charge", 0, 10000, 0) }).where(eq(schema.lessons.id, l.id));
   } else if (action === "delete") {
@@ -208,7 +225,10 @@ export async function saveDrivingSettingsAction(bid: string, f: FormData) {
     quietFrom: hm("quietFrom", cur.quietFrom), quietTo: hm("quietTo", cur.quietTo), quietShabbat: !!f.get("quietShabbat"),
     dailySummaryAt: s(f, "dailySummaryAt") ? hm("dailySummaryAt", cur.dailySummaryAt) : "",
     notifyOnBooking: !!f.get("notifyOnBooking"), notifyOnCancel: !!f.get("notifyOnCancel"),
-    minLessonsForTest: n(f, "minLessonsForTest", 0, 100, cur.minLessonsForTest),
+    minLessonsForTest: n(f, "minLessonsForTest", 0, 100, cur.minLessonsForTest), longLessonCounts: s(f, "longLessonCounts") === "one" ? "one" : "time",
+    theoryFirst: !!f.get("theoryFirst"), requireInternalTest: !!f.get("requireInternalTest"), termsText: s(f, "termsText").replace(/\r\n/g, "\n").slice(0, 3500),
+    topics: [...new Set(s(f, "topics").split(/[\n,]/).map((x) => x.trim()).filter(Boolean))].slice(0, 80),
+    expiries: { licence: day(f, "expLicence") ?? "", car: day(f, "expCar") ?? "", insurance: day(f, "expInsurance") ?? "" },
     internalTestPrice: n(f, "internalTestPrice", 0, 5000, cur.internalTestPrice), externalTestPrice: n(f, "externalTestPrice", 0, 5000, cur.externalTestPrice),
     templates: {
       lessonReminder: s(f, "t_lessonReminder"), paymentReminder: s(f, "t_paymentReminder"), instructorAlert: s(f, "t_instructorAlert"),

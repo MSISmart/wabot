@@ -30,6 +30,7 @@ export default async function Students({ params, searchParams }: { params: Promi
       <PageHead title="תלמידים" sub={`${all.filter((s) => s.status === "active").length} פעילים`}>
         <div className="flex gap-2">
           <a href={`/api/b/${id}/export/students`} className="btn btn-quiet btn-sm">ייצוא לאקסל</a>
+          <a href={`/api/b/${id}/export/lessons`} className="btn btn-quiet btn-sm">ייצוא שיעורים</a>
           <Link href={`/b/${id}/students${sp.all ? "" : "?all=1"}`} className="btn btn-quiet btn-sm">{sp.all ? "בלי לא פעילים" : "כולל לא פעילים"}</Link>
         </div>
       </PageHead>
@@ -98,6 +99,9 @@ export default async function Students({ params, searchParams }: { params: Promi
           <div><label className="label" htmlFor="n-c">עיר</label><input id="n-c" name="city" className="input" /></div>
           <div><label className="label" htmlFor="n-g">רכב</label><select id="n-g" name="gear" className="input"><option value="auto">אוטומט</option><option value="manual">ידני</option></select></div>
           <div><label className="label" htmlFor="n-pr">שיעורים שכבר עשה</label><input id="n-pr" name="priorLessons" type="number" min={0} defaultValue={0} className="input" /></div>
+          <div><label className="label" htmlFor="n-bd">תאריך לידה</label><input id="n-bd" name="birthDate" type="date" className="input" /></div>
+          <label className="flex items-start gap-2 self-end text-sm sm:col-span-2"><input type="checkbox" name="medicalSeen" className="mt-1" /><span>ראיתי את ה-SMS השני ממשרד התחבורה, והוא של התלמיד הזה</span></label>
+          <p className="hint sm:col-span-3">בלי תאריך לידה ובלי הסימון הזה אי אפשר לקבוע לו שיעור.</p>
           <div className="self-end"><Submit>הוספת התלמיד</Submit></div>
         </form>
       </details>

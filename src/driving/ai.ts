@@ -96,8 +96,11 @@ ${HEBREW}
 ${STYLE}
 
 # General facts (Israel)
-- Before practical lessons: submit a driving license request with a health declaration (gov.il, משרד התחבורה) → a first SMS arrives.
-  Then a photo and eye test at an authorized station → a second SMS (the digital "טופס ירוק"), which allows practical lessons.
+- Before practical lessons: submit a driving license request with a health declaration (gov.il, משרד התחבורה) → a first SMS, which is NOT yet a permission.
+  Then a photo and eye test at an authorized station → a second SMS saying the eye test is fine and practical lessons may begin.
+  The instructor must see the second SMS. Lessons are allowed only from age 16 and a half.
+- The practical test also needs: theory passed, an internal test, and the ministry's test fee paid.
+- NEVER say that this student may start, is approved, is ready for a test, passed anything, or may drive. Only the instructor says that → "human".
 - This assistant can: book, move and cancel lessons, show upcoming lessons, the balance and the number of lessons done.
 
 # Instructor info
@@ -179,8 +182,9 @@ export function registrationPrompt(b: Business, ctx: RegContext) {
 # kind
 - "info": the message gives (some of) the details.
 - "question": they ask something ("למה צריך ת״ז?", "כמה עולה שיעור?", "זה מאובטח?", "מה זה ה-SMS הזה?"). Put a short helpful answer in "reply".
-  Facts: details go only to the instructor, for registering the student at the Ministry of Transport (משרד התחבורה). The two SMS messages come from the ministry:
-  the first after submitting the license request and health declaration, the second after the photo and eye test, and it allows practical lessons.
+  Facts: details go only to the instructor, for registering the student at the Ministry of Transport (משרד התחבורה). Two SMS messages come from the ministry:
+  the first after submitting the license request and health declaration (not yet a permission), the second after the photo and eye test: it allows practical lessons, and the instructor must see it.
+  The ID number is also needed for the student ledger the instructor must keep. A picture of the ID card is not needed. Never tell the student that they are approved or may start.
   Lesson price: ${settingsOf(b).unitPrice} ₪ for ${settingsOf(b).unitMinutes} minutes. Other prices or policies: only if written below; otherwise say it's a question for the instructor
   and that they can ask him directly after registering. Never promise that the instructor will call or write back.
 - "refuse": they don't want to give a detail now. "reply" = a short understanding answer explaining why it's needed.
@@ -217,11 +221,15 @@ export async function aiRegistration(b: Business, text: string, ctx: RegContext,
 // instructor
 // =====================================================================================
 export type InstructorCmd = {
-  command: "approve" | "reject" | "schedule" | "block" | "dayoff" | "unblock" | "book" | "cancel" | "no_show" | "payment" | "debts" | "income" | "student" | "message" | "broadcast" | "price" | "passed" | "pause" | "resume" | "help" | "unknown";
+  command: "approve" | "reject" | "schedule" | "block" | "dayoff" | "unblock" | "book" | "cancel" | "no_show" | "payment" | "debts" | "income" | "student" | "message" | "broadcast" | "price" | "passed" | "pause" | "resume" | "help" | "unknown"
+    | "saw_sms" | "theory" | "registered" | "internal_passed" | "fee_paid" | "failed" | "prior" | "birth" | "missing" | "test" | "internal_test" | "topic" | "lessons_ok" | "undo" | "students";
   student: string | null; date: string | null; time: string | null; time_to: string | null; amount: number | null; method: string | null; units: number | null; text: string | null;
   reply?: string | null;
+  /** The message itself, for dates that code reads on its own (a birth date, when a test was passed). */
+  raw?: string;
 };
-const COMMANDS = ["approve", "reject", "schedule", "block", "dayoff", "unblock", "book", "cancel", "no_show", "payment", "debts", "income", "student", "message", "broadcast", "price", "passed", "pause", "resume", "help", "unknown"];
+const COMMANDS = ["approve", "reject", "schedule", "block", "dayoff", "unblock", "book", "cancel", "no_show", "payment", "debts", "income", "student", "message", "broadcast", "price", "passed", "pause", "resume", "help", "unknown",
+  "saw_sms", "theory", "registered", "internal_passed", "fee_paid", "failed", "prior", "birth", "missing", "test", "internal_test", "topic", "lessons_ok", "undo", "students"];
 
 export function instructorPrompt(now: DateTime, students: string[]) {
   return `The driving instructor writes to his own assistant on WhatsApp, in free Hebrew. Map the message to ONE command as JSON.
@@ -239,7 +247,16 @@ Code checks everything and asks him to confirm before changing data, so extract 
 - debts: who owes money. income: this month's income.
 - student: show a student's card / how many lessons / balance of one student.
 - message: send text to one student (text = the message to send, as he wants it delivered). broadcast: send text to all active students.
-- price: change the lesson price (amount). passed: the student passed the test.
+- price: change the lesson price (amount).
+- passed: the student passed the PRACTICAL test of the ministry ("דני עבר טסט"). "לא עבר" or "נכשל" → failed, never passed.
+- failed: the student failed the practical test.
+- internal_passed: passed the INTERNAL test ("עבר פנימי", "עבר טסט פנימי"). theory: passed the theory test (date = when, only if said).
+- saw_sms: he saw the ministry's second SMS of a student. registered: he registered the student in the ministry system ("ברוש").
+- fee_paid: the student paid the ministry's test FEE ("אגרה"). Money the instructor himself received is "payment".
+- test: set the practical test on a date/time he got. internal_test: set an internal test on a date/time.
+- missing: what a student still lacks before the test, or "is X ready for a test". prior: lessons done with a previous instructor (amount = how many).
+- birth: the student's date of birth (date, in the past). topic: a topic the student learned (text = the topic).
+- lessons_ok: all of today's lessons took place. undo: take back the last thing he did. students: list his students.
 - pause / resume: stop or restart the bot. help: what can you do.
 - unknown: anything else, or too unclear. Then "reply" = one short clarifying question in Hebrew.
 

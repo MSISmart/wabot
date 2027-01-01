@@ -320,6 +320,7 @@ export async function upcomingLessons(studentId: string, limit = 10) {
 }
 
 // ---------- money ----------
+export const lessonPrice = (l: Lesson) => l.fixedPrice ?? Math.round((l.units * l.pricePerUnit) / 100);
 /** What a lesson costs. A booked lesson whose time has passed counts as given unless marked otherwise. */
 export function lessonCost(l: Lesson, now = Date.now()) {
   if (l.status === "cancelled" || l.status === "no_show") return l.charge ?? 0;

@@ -6,7 +6,7 @@ import { getDb, schema } from "@/db";
 import { addLessonAction, addPaymentAction, decideStudentAction, deletePaymentAction, lessonStatusAction, saveStudentAction } from "@/app/driving-actions";
 import { Flash, PageHead } from "@/components/flash";
 import { Submit } from "@/components/ui";
-import { balanceOf, decryptId, fullName, lessonCost, lessonsTowardTest, settingsOf } from "@/driving/core";
+import { balanceOf, clearedOn, decryptId, hadLesson, fullName, lessonCost, lessonsTowardTest, settingsOf, testGaps } from "@/driving/core";
 import { DOC_HE, KIND_HE, LESSON_HE, STATUS_HE, nis, unitsHe, phoneHe } from "@/driving/view";
 import { requireBusiness } from "@/lib/auth";
 
@@ -28,6 +28,10 @@ export default async function StudentPage({ params, searchParams }: { params: Pr
   const media = [[s.idMediaUrl, "תעודת זהות"], [s.sms1MediaUrl, "SMS ראשון"], [s.sms2MediaUrl, "SMS שני"]].filter(([u]) => u) as [string, string][];
   const today = DateTime.now().setZone(tz).toISODate()!;
 
+  const may = clearedOn(business, s, today, await hadLesson(s.id));
+  const gaps = s.status === "passed" ? [] : await testGaps(business, s, s.testDate && s.testDate > today ? s.testDate : today, today);
+  const iso = (d: Date | null) => (d ? DateTime.fromJSDate(d, { zone: tz }).toFormat("d/M/yy") : "");
+
   return (
     <div className="max-w-4xl">
       <Link href={`/b/${id}/students`} className="mb-3 inline-block text-sm text-bottle hover:underline">→ כל התלמידים</Link>
@@ -37,15 +41,24 @@ export default async function StudentPage({ params, searchParams }: { params: Pr
       <Flash sp={sp} />
 
       <div className="mb-6 grid gap-3 sm:grid-cols-3">
-        <div className="panel px-5 py-3"><p className="text-sm text-muted">שיעורים עד טסט</p><p className="text-2xl font-semibold tabular-nums">{done} <span className="text-base font-normal text-muted">/ {cfg.minLessonsForTest}</span></p></div>
+        <div className="panel px-5 py-3"><p className="text-sm text-muted">שיעורים שאישרת{bal.waitingLessons > 0 && ` · ${bal.waitingLessons} מחכים`}</p><p className="text-2xl font-semibold tabular-nums">{done} <span className="text-base font-normal text-muted">/ {cfg.minLessonsForTest}</span></p></div>
         <div className="panel px-5 py-3"><p className="text-sm text-muted">יתרה לתשלום</p><p className={`text-2xl font-semibold tabular-nums ${bal.balance > 0 ? "text-danger" : ""}`}>{nis(bal.balance)}</p></div>
         <div className="panel px-5 py-3"><p className="text-sm text-muted">שולם עד היום</p><p className="text-2xl font-semibold tabular-nums">{nis(bal.paid)}</p></div>
       </div>
 
+      {s.status !== "passed" && (
+        <section className="panel mb-6 p-5">
+          <h2 className="mb-2">הדרך לטסט</h2>
+          {may.ok ? <p className="text-sm">מותר לקבוע לו שיעורים.</p> : <div className="text-sm"><p className="font-medium text-danger">עוד אסור לקבוע לו שיעור:</p><ul className="list-disc pe-5 ps-5">{may.blockers.map((x) => <li key={x.code}>{x.instructor}</li>)}</ul></div>}
+          {gaps.length > 0 ? <div className="mt-3 text-sm"><p className="font-medium">לפני טסט חסר:</p><ul className="list-disc pe-5 ps-5">{gaps.map((x) => <li key={x.instructor}>{x.instructor}</li>)}</ul></div>
+            : <p className="mt-3 text-sm">לפי מה שסימנת לא חסר כלום לטסט. ההחלטה אם הוא מוכן היא שלך.</p>}
+        </section>
+      )}
+
       {(s.status === "pending_approval" || s.status === "rejected") && (
         <section className="mb-6 rounded-xl border border-[#ecd9ad] bg-amber-soft p-5">
           <h2 className="mb-2">אישור תלמיד</h2>
-          <p className="mb-3 text-sm">ת״ז: <span className={`tag ${DOC_HE[s.idStatus][1]}`}>{DOC_HE[s.idStatus][0]}</span>{cfg.requireSms && <> · SMS ראשון: <span className={`tag ${DOC_HE[s.sms1Status][1]}`}>{DOC_HE[s.sms1Status][0]}</span> · SMS שני: <span className={`tag ${DOC_HE[s.sms2Status][1]}`}>{DOC_HE[s.sms2Status][0]}</span></>}</p>
+          <p className="mb-3 text-sm">ת״ז: <span className={`tag ${DOC_HE[s.idStatus][1]}`}>{DOC_HE[s.idStatus][0]}</span> · SMS שני: <span className={`tag ${DOC_HE[s.sms2Status][1]}`}>{DOC_HE[s.sms2Status][0]}</span></p>
           {media.length > 0 && (
             <div className="mb-4 flex flex-wrap gap-3">
               {media.map(([u, label]) => (
@@ -59,7 +72,9 @@ export default async function StudentPage({ params, searchParams }: { params: Pr
           )}
           <p className="hint mb-3">התמונות נמחקות מהמערכת אחרי האישור או הדחייה.</p>
           <div className="flex flex-wrap items-end gap-2">
-            <form action={decideStudentAction.bind(null, id, sid, true)}><Submit>אישור התלמיד</Submit></form>
+            <form action={decideStudentAction.bind(null, id, sid, true)} className="space-y-2">
+              {!s.medicalSeenAt && <label className="flex items-start gap-2 text-sm"><input type="checkbox" name="medicalSeen" required className="mt-1" /><span>ראיתי את ה-SMS השני (&quot;באפשרותך להתחיל בלימודי הנהיגה המעשיים&quot;), והוא של התלמיד הזה</span></label>}
+              <Submit>אישור התלמיד</Submit></form>
             <form action={decideStudentAction.bind(null, id, sid, false)} className="flex flex-wrap items-end gap-2">
               <div><label className="label" htmlFor="reason">סיבת דחייה (התלמיד יראה אותה)</label><input id="reason" name="reason" className="input" placeholder="למשל: ה-SMS השני לא ברור" /></div>
               <Submit className="btn btn-danger">דחייה</Submit>
@@ -78,11 +93,12 @@ export default async function StudentPage({ params, searchParams }: { params: Pr
                   const st = DateTime.fromJSDate(l.startAt, { zone: tz });
                   const past = l.endAt.getTime() <= now;
                   const shown = l.status === "booked" && past ? "completed" : l.status;
+                  const open = shown === "completed" && past && !l.confirmedAt && l.kind !== "external_test";
                   return (
                     <li key={l.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-2.5 text-sm">
                       <span className="w-24 tabular-nums">{st.toFormat("d/M/yy HH:mm")}</span>
                       <span className="min-w-0 flex-1">{KIND_HE[l.kind]} · {unitsHe(l.units)}{l.pickup && ` · 📍${l.pickup}`}</span>
-                      <span className={`tag ${LESSON_HE[shown][1]}`}>{LESSON_HE[shown][0]}</span>
+                      <span className={`tag ${open ? "tag-warn" : LESSON_HE[shown][1]}`}>{open ? "מחכה לאישור שלך" : LESSON_HE[shown][0]}</span>
                       <span className="w-16 text-end tabular-nums">{lessonCost(l, now) ? nis(lessonCost(l, now)) : l.status === "booked" ? nis(l.fixedPrice ?? Math.round((l.units * l.pricePerUnit) / 100)) : "—"}</span>
                       <details className="relative">
                         <summary className="btn btn-quiet btn-sm cursor-pointer list-none">פעולות</summary>
@@ -93,6 +109,10 @@ export default async function StudentPage({ params, searchParams }: { params: Pr
                               <label className="flex items-center gap-2"><input type="checkbox" name="notify" defaultChecked /> להודיע לתלמיד</label>
                               <Submit className="btn btn-danger btn-sm w-full" confirm="לבטל את השיעור?">ביטול השיעור</Submit>
                             </form>
+                          )}
+                          {open && (
+                            <form action={lessonStatusAction.bind(null, id, l.id)}><input type="hidden" name="action" value="completed" /><input type="hidden" name="back" value={here} />
+                              <Submit className="btn btn-sm w-full">השיעור התקיים</Submit></form>
                           )}
                           {past && l.status !== "cancelled" && (
                             <form action={lessonStatusAction.bind(null, id, l.id)} className="space-y-2">
@@ -154,6 +174,7 @@ export default async function StudentPage({ params, searchParams }: { params: Pr
               <div><label className="label" htmlFor="l-p">מחיר מיוחד (לא חובה)</label><input id="l-p" name="fixedPrice" type="number" min={0} className="input" placeholder={`${cfg.unitPrice} ₪ ליחידה`} /></div>
               <div><label className="label" htmlFor="l-pk">נקודת איסוף (לא חובה)</label><input id="l-pk" name="pickup" className="input" placeholder="ברירת מחדל: הבית" /></div>
               <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="notify" defaultChecked /> לשלוח לתלמיד הודעה</label>
+              {gaps.length > 0 && <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="allowGaps" /> טסט: לקבוע גם אם חסר משהו ברשימה</label>}
               <Submit>קביעה</Submit>
             </form>
           </section>
@@ -197,6 +218,17 @@ export default async function StudentPage({ params, searchParams }: { params: Pr
                 ) : <p className="text-sm text-muted">לא נמסרה</p>}
                 <input name="idNumber" dir="ltr" inputMode="numeric" placeholder="עדכון מספר" className="input mt-1" aria-label="עדכון מספר תעודת זהות" />
               </div>
+              <div><label className="label" htmlFor="s-bd">תאריך לידה</label><input id="s-bd" name="birthDate" type="date" defaultValue={s.birthDate ?? ""} className="input" /></div>
+              <div className="space-y-1.5 text-sm">
+                {([["medicalSeen", "ראיתי את ה-SMS השני, והוא שלו", s.medicalSeenAt], ["registered", "רשום בברוש", s.schoolRegisteredAt], ["internalPassed", "עבר טסט פנימי", s.internalTestPassedAt], ["feePaid", "שילם אגרת טסט", s.feePaidAt]] as const).map(([k, l, v]) => (
+                  <label key={k} className="flex items-center gap-2"><input type="checkbox" name={k} defaultChecked={!!v} /> {l}{v && <span className="text-muted"> ({iso(v)})</span>}</label>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div><label className="label" htmlFor="s-md">תאריך בדיקת ראייה</label><input id="s-md" name="medicalDate" type="date" defaultValue={s.medicalDate ?? ""} className="input" /></div>
+                <div><label className="label" htmlFor="s-th">עבר תאוריה ב-</label><input id="s-th" name="theoryDate" type="date" defaultValue={s.theoryDate ?? ""} className="input" /></div>
+              </div>
+              {cfg.topics.length > 0 && <fieldset className="text-sm"><legend className="label">נושאים שלמד</legend><div className="grid grid-cols-2 gap-1">{cfg.topics.map((x) => <label key={x} className="flex items-center gap-2"><input type="checkbox" name="topic" value={x} defaultChecked={s.topics.includes(x)} /> {x}</label>)}</div></fieldset>}
               <div><label className="label" htmlFor="s-td">תאריך טסט</label><input id="s-td" name="testDate" type="date" defaultValue={s.testDate ?? ""} className="input" /></div>
               <div><label className="label" htmlFor="s-st">סטטוס</label>
                 <select id="s-st" name="status" defaultValue={s.status} className="input">{Object.entries(STATUS_HE).map(([k, [v]]) => <option key={k} value={k}>{v}</option>)}</select></div>

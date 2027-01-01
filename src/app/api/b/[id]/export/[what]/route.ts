@@ -1,8 +1,8 @@
 import { DateTime } from "luxon";
 import { asc, desc, eq } from "drizzle-orm";
 import { getDb, schema } from "@/db";
-import { balanceOf, fullName, lessonsTowardTest, settingsOf } from "@/driving/core";
-import { STATUS_HE } from "@/driving/view";
+import { balanceOf, fullName, lessonCost, lessonsTowardTest, settingsOf } from "@/driving/core";
+import { KIND_HE, LESSON_HE, STATUS_HE } from "@/driving/view";
 import { apiBusiness } from "@/lib/auth";
 
 const cell = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
@@ -26,6 +26,13 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   } else if (what === "payments") {
     const list = await db.select({ p: schema.payments, s: schema.students }).from(schema.payments).innerJoin(schema.students, eq(schema.students.id, schema.payments.studentId)).where(eq(schema.payments.businessId, id)).orderBy(desc(schema.payments.paidAt));
     rows = [["תאריך", "תלמיד", "טלפון", "סכום", "אמצעי", "הערה"], ...list.map(({ p, s }) => [DateTime.fromJSDate(p.paidAt, { zone: tz }).toFormat("dd/MM/yyyy"), fullName(s), s.phone, p.amount, p.method, p.notes])];
+  } else if (what === "lessons") {
+    // The raw material for the student ledger he must keep: each lesson with its date, length and whether he confirmed it.
+    const list = await db.select({ l: schema.lessons, s: schema.students }).from(schema.lessons).innerJoin(schema.students, eq(schema.students.id, schema.lessons.studentId)).where(eq(schema.lessons.businessId, id)).orderBy(asc(schema.students.firstName), asc(schema.lessons.startAt));
+    rows = [["תלמיד", "טלפון", "תאריך", "שעה", "דקות", "סוג", "יחידות", "מצב", "אישור המורה", "חיוב"], ...list.map(({ l, s }) => {
+      const d = DateTime.fromJSDate(l.startAt, { zone: tz });
+      return [fullName(s), s.phone, d.toFormat("dd/MM/yyyy"), d.toFormat("HH:mm"), Math.round((l.endAt.getTime() - l.startAt.getTime()) / 60000), KIND_HE[l.kind], l.units / 100, LESSON_HE[l.status][0], l.confirmedAt ? DateTime.fromJSDate(l.confirmedAt, { zone: tz }).toFormat("dd/MM/yyyy") : "", lessonCost(l)];
+    })];
   } else return new Response("not found", { status: 404 });
   return new Response(csv(rows), { headers: { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="${what}-${DateTime.now().toFormat("yyyy-MM-dd")}.csv"` } });
 }

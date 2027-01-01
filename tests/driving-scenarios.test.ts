@@ -70,7 +70,7 @@ async function activeStudent(lessons: { day: number; time: string; units?: numbe
   const { contact } = await contactFor(b, wa);
   const [s] = await db.insert(schema.students).values({
     businessId: b.id, contactId: contact.id, phone: wa, firstName: "נוי", lastName: `בדיקה${n}`, street: "הרצל", houseNumber: "5", city: "חולון",
-    gear: "auto", idStatus: "approved", sms1Status: "approved", sms2Status: "approved", status: "active", welcomedAt: new Date(),
+    gear: "auto", idStatus: "approved", sms1Status: "approved", sms2Status: "approved", status: "active", welcomedAt: new Date(), birthDate: "2005-04-10", medicalSeenAt: new Date(),
   }).returning();
   await db.update(schema.conversations).set({ lastInboundAt: new Date() }).where(eq(schema.conversations.contactId, contact.id));
   for (const l of lessons) {
@@ -157,7 +157,7 @@ function kind(m: OutMsg): string {
   if (/בוטל ✅/.test(t)) return "cancelled";
   if (/היתרה לתשלום|אין לך חוב|יש לך זכות/.test(t)) return "balance";
   if (/השיעורים הקרובים שלך|אין לך שיעורים קבועים/.test(t)) return "next";
-  if (/^עשית \d+ שיעורים/.test(t)) return "count";
+  if (/^נספרו לך \d+ שיעורים/.test(t)) return "count";
   if (/העברתי למורה|העברתי את הבקשה למורה/.test(t)) return "human";
   if (/^המחירים/.test(t)) return "price";
   if (/^אפשר לבטל או להזיז לבד/.test(t)) return "policy";
@@ -194,7 +194,7 @@ const RULE_CASES: [string, string | string[]][] = [
   ["יום רביעי", "slots"], ["רביעי", "slots"], ["ברביעי", "slots"], ["ביום ד", "slots"], ["ביום ד׳", "slots"],
   ["תקבע לי ב-5", "days"], ["ב-8 בבוקר", "days"], ["17:00", "days"], ["בשבע וחצי בבוקר", "days"],
   ["שיעור כפול ביום רביעי", "slots"], ["כפול ברביעי ב-10", "booked"], ["דאבל ביום רביעי", "slots"],
-  ["תקבע לי שיעור בעוד שבוע", "slots"], ["שבוע הבא ביום רביעי", "slots"], ["תקבע לי ל-16/12", ["slots", "other: "]],
+  ["תקבע לי שיעור בעוד שבוע", "slots"], ["שבוע הבא ביום רביעי", "slots"], [`תקבע לי ל-${NOW.plus({ days: 2 }).toFormat("d/M")}`, ["slots", "other: "]],
   ["אפשר שיעור בשבת?", "days"], ["תקבע לי ביום שישי", "slots"], ["תקבע לי היום", "slots"],
   ["תקבע לי בעוד חודש", ["days", "other: אפשר לקבוע עד"]], ["תקבע לי ל-1/1/2020", "days"],
   ["תקבע לי מחר בבוקר", "other: יש לך כבר שיעור"], ["יש מצב לשיעור ביום רביעי?", "slots"], ["בא לי שיעור ביום ראשון", "slots"],
@@ -464,27 +464,28 @@ describe("moving and cancelling", () => {
 describe("registration", () => {
   it("a full registration with messy answers", async () => {
     const wa = phone();
-    const r = await chat(wa, ["היי", "עידו כהן", "תומר 26 זכרון יעקב", "אוטומט", "012", "0329817704", { pic: "sim:sms1" }, { pic: "sim:sms2" }], NOW, "registration: messy");
+    const r = await chat(wa, ["היי", "עידו כהן", "תומר 26 זכרון יעקב", "3.4.05", "אוטומט", "012", "0123456782", { pic: "sim:sms2" }], NOW, "registration: messy");
     expect(allText(r)).toContain("9 ספרות");
     const s = await student(wa);
-    expect(s.idLast4).toBe("7704"); // the leading zero was an extra digit (a real case)
+    expect(s.idLast4).toBe("6782"); // the leading zero was an extra digit (a real case)
     expect(s.status).toBe("pending_approval");
   });
-  it("a wrong check digit is explained; a photo of the ID is accepted instead", async () => {
+  it("a wrong check digit is explained; a photo of the ID is not kept and the number is asked for", async () => {
     const wa = phone();
-    const r = await chat(wa, ["שלום", "דנה לוי", "הגפן 3 רעננה", "ידני", "123456789", { pic: "sim:id" }]);
+    const r = await chat(wa, ["שלום", "דנה לוי", "הגפן 3 רעננה", "3.4.2005", "ידני", "123456789", { pic: "sim:id" }]);
     expect(allText(r)).toContain("ספרת הביקורת");
-    expect((await student(wa)).idStatus).toBe("pending");
+    expect(last(r).text).toContain("מספיק לכתוב כאן את המספר");
+    expect(await student(wa)).toMatchObject({ idStatus: "missing", idMediaUrl: null, sms2MediaUrl: null });
   });
   it("'עוד לא' at the SMS step explains the process and keeps waiting", async () => {
     const wa = phone();
-    const r = await chat(wa, ["היי", "רון שמש", "ויצמן 10 כפר סבא", "אוטומט", "000000018", "עוד לא"]);
+    const r = await chat(wa, ["היי", "רון שמש", "ויצמן 10 כפר סבא", "3.4.2005", "אוטומט", "000000018", "עוד לא"]);
     expect(last(r).text).toContain("משרד התחבורה");
     expect((await student(wa)).status).toBe("registering");
   });
   it("a pending student who asks to book is told it waits for approval", async () => {
     const wa = phone();
-    await chat(wa, ["היי", "רון שמש", "ויצמן 10 כפר סבא", "אוטומט", "000000018", { pic: "sim:1" }, { pic: "sim:2" }]);
+    await chat(wa, ["היי", "רון שמש", "ויצמן 10 כפר סבא", "3.4.2005", "אוטומט", "000000018", { pic: "sim:2" }]);
     expect(last(await chat(wa, ["אפשר לקבוע שיעור?"])).text).toContain("לאישור");
   });
 });
@@ -497,8 +498,10 @@ describe("instructor", () => {
     const db = await getDb();
     await db.update(schema.students).set({ status: "active" }).where(and(eq(schema.students.businessId, b.id), eq(schema.students.status, "pending_approval")));
     const wa = phone();
-    await chat(wa, ["היי", "גיל אור", "הרצל 1 חולון", "ידני", "000000018", { pic: "sim:1" }, { pic: "sim:2" }]);
+    await chat(wa, ["היי", "גיל אור", "הרצל 1 חולון", "3.4.2005", "ידני", "000000018", { pic: "sim:2" }]);
     await processInbound(b.id, INSTRUCTOR, "", { kind: "text", text: "תאשר אותו" }, NOW);
+    expect((await student(wa)).status).toBe("pending_approval");
+    await processInbound(b.id, INSTRUCTOR, "", { kind: "text", text: "כן" }, NOW); // "did you see the second SMS?"
     expect((await student(wa)).status).toBe("active");
   });
   it("day off and unblock speak proper Hebrew", async () => {

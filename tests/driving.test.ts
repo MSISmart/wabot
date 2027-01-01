@@ -68,7 +68,7 @@ async function activeStudent(first = "תלמיד", last = `מספר${n + 1}`) {
   const { contact } = await contactFor(await biz(), wa);
   await db.insert(schema.students).values({
     businessId: b.id, contactId: contact.id, phone: wa, firstName: first, lastName: last, street: "הרצל", houseNumber: "5", city: "חולון",
-    gear: "auto", idStatus: "approved", sms1Status: "approved", sms2Status: "approved", status: "active", welcomedAt: new Date(),
+    gear: "auto", idStatus: "approved", sms1Status: "approved", sms2Status: "approved", status: "active", welcomedAt: new Date(), birthDate: "2005-04-10", medicalSeenAt: new Date(),
   });
   // as if they wrote to us recently, so WhatsApp's 24-hour window is open
   await db.update(schema.conversations).set({ lastInboundAt: new Date() }).where(eq(schema.conversations.contactId, contact.id));
@@ -160,12 +160,15 @@ describe("registration", () => {
     await say(wa, "שלום?");
     expect((await out(wa)).filter((m) => m.text.includes("העוזר האוטומטי")).length).toBe(1);
   });
-  it("collects name, address (only what is missing), gear, ID and the two SMS", async () => {
+  it("collects name, address (only what is missing), birth date, gear, ID and the second SMS", async () => {
     let m = await say(wa, "דני כהן");
     expect(m.text).toContain("כתובת");
     m = await say(wa, "הרצל 5");
     expect(m.text).toContain("חסר לי: עיר");
     m = await say(wa, "חולון");
+    expect(m.text).toContain("תאריך הלידה");
+    m = await say(wa, "10.4.2005");
+    expect((await out(wa)).at(-2)!.text).toContain("10.4.2005"); // read back
     expect(m.type).toBe("buttons");
     m = await tap(wa, "gear:auto");
     expect(m.text).toContain("תעודת הזהות");
@@ -175,8 +178,6 @@ describe("registration", () => {
     expect(m.text).toContain("SMS");
     m = await say(wa, "עוד לא");
     expect(m.text).toContain("תחנות הצילום");
-    m = await pic(wa, "https://api.kapso.ai/media/sms1");
-    expect(m.text).toContain("SMS השני");
     m = await pic(wa, "https://api.kapso.ai/media/sms2");
     expect(m.text).toContain("קיבלתי את כל הפרטים");
     const s = await student(wa);
@@ -185,7 +186,7 @@ describe("registration", () => {
     expect(decryptId(s.idNumberEnc)).toBe("123456782");
     const io = await instructorOut();
     expect(io.some((x) => x.text.includes("תלמיד חדש") && x.text.includes("אשר דני כהן"))).toBe(true);
-    expect(io.filter((x) => x.type === "image").length).toBe(2);
+    expect(io.filter((x) => x.type === "image").length).toBe(1);
   });
   it("a pending student cannot book yet", async () => {
     const m = await say(wa, "תקבע לי מחר ב-10");
@@ -193,8 +194,11 @@ describe("registration", () => {
     expect(await lessonsOf(wa)).toEqual([]);
   });
   it("the instructor approves with a typo; pictures are not kept after the decision", async () => {
-    const m = await ins("אשר דני כהנ");
-    expect(m.text).toContain("אושר");
+    let m = await ins("אשר דני כהנ");
+    expect(m.text).toContain("ראית את ה-SMS השני של דני כהן"); // he is asked about the message itself first
+    expect((await student(wa)).status).toBe("pending_approval");
+    m = await tap(INSTRUCTOR, ids(m)[0]);
+    expect(m.text).toContain("אישרתי");
     const s = await student(wa);
     expect(s.status).toBe("active");
     expect([s.idMediaUrl, s.sms1MediaUrl, s.sms2MediaUrl]).toEqual([null, null, null]);
@@ -205,17 +209,16 @@ describe("registration", () => {
     await say(w2, "שלום");
     await say(w2, "דניאל לוי");
     await say(w2, "ויצמן 12 רחובות");
+    await say(w2, "1/2/2004");
     await tap(w2, "gear:manual");
-    await pic(w2, "https://x/id");
-    await pic(w2, "https://x/s1");
+    await say(w2, "000000018");
     await pic(w2, "https://x/s2");
     expect((await student(w2)).status).toBe("pending_approval");
     const m = await ins("דחה דניאל לוי SMS שני לא ברור");
     expect(m.text).toContain("נדחה");
     expect((await out(w2)).at(-1)!.text).toContain("SMS שני לא ברור");
-    let r = await pic(w2, "https://x/id2");
-    r = await pic(w2, "https://x/s1b");
-    r = await pic(w2, "https://x/s2b");
+    await say(w2, "000000018");
+    const r = await pic(w2, "https://x/s2b");
     expect(r.text).toContain("קיבלתי את כל הפרטים");
     expect((await student(w2)).status).toBe("pending_approval");
   });
@@ -224,7 +227,7 @@ describe("registration", () => {
     const w = phone();
     await say(w, "היי");
     const m = await say(w, "אני רונית אברהם מסוקולוב 8 בהרצליה, רוצה ללמוד על ידני");
-    expect(m.text).toContain("תעודת הזהות");
+    expect(m.text).toContain("תאריך הלידה");
     expect(await student(w)).toMatchObject({ firstName: "רונית", city: "הרצליה", gear: "manual" });
   });
 });
@@ -426,6 +429,9 @@ describe("money", () => {
     const db = await getDb();
     const s = await student(wa);
     await db.update(schema.students).set({ priorLessons: 10 }).where(eq(schema.students.id, s.id));
+    // lessons he hasn't confirmed are mentioned and not counted
+    expect((await say(wa, "כמה שיעורים עשיתי?")).text).toMatch(/נספרו לך 10 [\s\S]*מחכים לאישור/);
+    await db.update(schema.lessons).set({ confirmedAt: new Date() }).where(eq(schema.lessons.studentId, s.id));
     const m = await say(wa, "כמה שיעורים עשיתי?");
     expect(m.text).toContain("13");
     expect(m.text).toContain("נשארו 15");
@@ -479,7 +485,7 @@ describe("instructor commands", () => {
     expect((await out(wa)).at(-1)!.text).toContain("מחר אני מגיע ב-8");
     m = await ins("שלח לכולם: אני במילואים עד ה-15");
     expect(m.type).toBe("buttons");
-    m = await tap(INSTRUCTOR, "bc:yes");
+    m = await tap(INSTRUCTOR, ids(m)[0]);
     expect(m.text).toMatch(/נשלח ל-\d+/);
     expect((await out(wa)).at(-1)!.text).toContain("במילואים");
   });
@@ -495,6 +501,8 @@ describe("instructor commands", () => {
   it("passed test, unknown command, AI fallback for free wording", async () => {
     await activeStudent("גל", "רוזן");
     let m = await ins("גל עבר טסט");
+    expect(m.type).toBe("buttons"); // congratulating the wrong student can't be taken back quietly: always asked
+    m = await tap(INSTRUCTOR, ids(m)[0]);
     expect(m.text).toContain("עבר טסט");
     m = await ins("בלה בלה");
     expect(m.text).toContain("הפקודות שלי");
@@ -569,6 +577,7 @@ describe("free language through the AI (fake model)", () => {
     await say(w, "היי");
     await say(w, "גל ברק");
     await say(w, "הרצל 5 חולון");
+    await say(w, "10.4.2005");
     await tap(w, "gear:auto");
     setDrivingAiFake((kind) => kind === "registration"
       ? { first_name: null, last_name: null, street: null, house_number: null, city: null, gear: null, id_number: null, kind: "question", reply: "ת״ז נדרשת רק לרישום במשרד התחבורה." } : null);
@@ -626,6 +635,10 @@ describe("scheduled jobs", () => {
     const s = await student(wa);
     const st = DateTime.now().setZone(TZ).minus({ days: 9 });
     await db.insert(schema.lessons).values({ businessId: b.id, studentId: s.id, startAt: st.toJSDate(), endAt: st.plus({ minutes: 40 }).toJSDate(), units: 100, pricePerUnit: 180, source: "bot" });
+    const early = (await out(wa)).length;
+    await runDrivingJobs(DateTime.now().setZone(TZ).plus({ days: 1 }).set({ hour: 11 }).toJSDate());
+    expect((await out(wa)).length).toBe(early); // not confirmed by the instructor: nobody is chased for it
+    await db.update(schema.lessons).set({ confirmedAt: new Date() }).where(eq(schema.lessons.studentId, s.id));
     const noon = DateTime.now().setZone(TZ).plus({ days: 1 }).set({ hour: 12 }).toJSDate();
     await runDrivingJobs(noon);
     expect((await out(wa)).at(-1)!.text).toContain("180");
@@ -637,12 +650,11 @@ describe("scheduled jobs", () => {
     // A day no other test touches (other tests may run jobs "now", which can be after 20:00).
     let evening = DateTime.now().setZone(TZ).plus({ days: 4 }).set({ hour: 20, minute: 30 });
     if (evening.weekday === 6) evening = evening.plus({ days: 1 });
-    const before = (await instructorOut()).length;
+    const sums = async () => (await instructorOut()).filter((m) => /^מחר/.test(m.text)).length;
+    const before = await sums();
     await runDrivingJobs(evening.toJSDate());
     await runDrivingJobs(evening.plus({ minutes: 10 }).toJSDate());
-    const after = await instructorOut();
-    expect(after.length - before).toBe(1);
-    expect(after.at(-1)!.text).toMatch(/^מחר/);
+    expect((await sums()) - before).toBe(1);
   });
 });
 

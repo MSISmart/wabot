@@ -4,6 +4,15 @@ import { hourWordsToDigits, parseDay, parseTime } from "@/lib/time";
 
 export const norm = (s: string) => s.trim().replace(/[״"׳'`]/g, "").replace(/[!?.,;:()]/g, " ").replace(/\s+/g, " ");
 
+/** "1,200" is one number. Without this the comma becomes a space and only "200" is read. */
+const joinThousands = (s: string) => s.replace(/(?<!\d)(\d{1,3}),(\d{3})(?!\d)/g, "$1$2");
+/**
+ * The same for the instructor's commands, which carry times, dates and amounts: "10:30" stays a time (norm alone makes
+ * it "10 30", which books 10:00), "12.2" becomes 12/2 and "1,200" stays 1200.
+ */
+export const normCommand = (s: string) =>
+  norm(joinThousands(dotDatesToSlash(s)).replace(/(?<!\d)(\d{1,2})[:.]([0-5]\d)(?!\d)/g, "$1\u0001$2")).replace(/\u0001/g, ":");
+
 /** Day parts the spec fixed: morning 07–12, noon 12–15, afternoon 15–18, evening 18–21. */
 export const DAY_PARTS = {
   morning: ["07:00", "12:00"], noon: ["12:00", "15:00"], afternoon: ["15:00", "18:00"], evening: ["18:00", "21:00"],
@@ -87,7 +96,7 @@ export function parseRange(text: string): [string, string] | null {
 }
 
 export function parseAmount(text: string): number | null {
-  const m = norm(text).replace(/(\d),(\d{3})/g, "$1$2").match(/(\d{2,6})/);
+  const m = norm(joinThousands(text)).match(/(\d{2,6})/);
   return m ? +m[1] : null;
 }
 

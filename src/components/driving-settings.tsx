@@ -3,6 +3,7 @@ import { dayOverrideAction, saveDrivingSettingsAction } from "@/app/driving-acti
 import { Submit } from "@/components/ui";
 import { aiConfigured } from "@/engine/ai";
 import { settingsOf } from "@/driving/core";
+import { termsDraft } from "@/driving/terms";
 
 const Num = ({ name, label, value, min = 0, max, step = 1, hint }: { name: string; label: string; value: number; min?: number; max?: number; step?: number; hint?: string }) => (
   <div><label className="label" htmlFor={name}>{label}</label><input id={name} name={name} type="number" min={min} max={max} step={step} defaultValue={value} className="input" />{hint && <p className="hint mt-0.5">{hint}</p>}</div>
@@ -58,7 +59,23 @@ export function DrivingSettings({ business: b }: { business: Business }) {
           <fieldset className="space-y-2">
             <legend className="mb-2 font-medium">תלמיד חדש</legend>
             <Check name="requireApproval" label="שיעור ראשון רק אחרי שאישרתי את התלמיד" on={c.requireApproval} />
-            <Check name="requireSms" label="לבקש את שני אישורי ה-SMS של משרד התחבורה" on={c.requireSms} />
+            <Check name="requireSms" label="הבוט מבקש מהתלמיד צילום של ה-SMS השני ממשרד התחבורה" on={c.requireSms} hint="גם בלי זה, אי אפשר לקבוע שיעור עד שסימנת שראית את ה-SMS. זה לא ניתן לכיבוי." />
+            <Check name="theoryFirst" label="שיעור ראשון רק אחרי תאוריה" on={c.theoryFirst} hint="ה-SMS השני מאשר להתחיל גם בלי תאוריה, אבל יש דף של משרד התחבורה שדורש אותה. ההחלטה שלך." />
+            <div><label className="label" htmlFor="termsText">התנאים שלי (התלמיד מאשר אותם לפני השיעור הראשון)</label>
+              <textarea id="termsText" name="termsText" defaultValue={c.termsText} rows={8} maxLength={3500} className="input" placeholder={termsDraft(c)} />
+              <p className="hint mt-0.5">ריק = בלי תנאים. הטקסט האפור הוא הצעה לפי ההגדרות שלך, והוא לא נשלח עד שכותבים אותו כאן. שינוי של הנוסח דורש אישור חדש ממי שעוד לא התחיל.</p></div>
+          </fieldset>
+          <fieldset className="grid gap-4 sm:grid-cols-3">
+            <legend className="mb-2 font-medium">הדרך לטסט</legend>
+            <div><label className="label" htmlFor="longLessonCounts">שיעור כפול נספר למינימום</label>
+              <select id="longLessonCounts" name="longLessonCounts" defaultValue={c.longLessonCounts} className="input"><option value="time">לפי הזמן (כפול = 2)</option><option value="one">כשיעור אחד</option></select>
+              <p className="hint mt-0.5">לא נמצא כלל רשמי. כדאי לברר מול בית הספר.</p></div>
+            <div className="self-center sm:col-span-2"><Check name="requireInternalTest" label="טסט פנימי לפני טסט" on={c.requireInternalTest} hint="חובה היום. לכבות רק אם משרד התחבורה יבטל אותו." /></div>
+            {([["expLicence", "רישיון הנהיגה שלי בתוקף עד", c.expiries.licence], ["expCar", "רישיון הרכב בתוקף עד", c.expiries.car], ["expInsurance", "ביטוח הרכב בתוקף עד", c.expiries.insurance]] as const).map(([k, l, v]) => (
+              <div key={k}><label className="label" htmlFor={k}>{l}</label><input id={k} name={k} type="date" defaultValue={v} className="input" /></div>
+            ))}
+            <div className="sm:col-span-3"><label className="label" htmlFor="topics">נושאי הלימוד שלי (שורה לכל נושא)</label>
+              <textarea id="topics" name="topics" defaultValue={c.topics.join("\n")} rows={4} className="input" /><p className="hint mt-0.5">ריק = בלי רשימת נושאים. מסמנים בוואטסאפ: דני למד חניה</p></div>
           </fieldset>
           <fieldset className="grid gap-4 sm:grid-cols-3">
             <legend className="mb-2 font-medium">תזכורות והודעות</legend>

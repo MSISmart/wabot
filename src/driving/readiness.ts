@@ -59,8 +59,8 @@ export const showDate = (iso: string) => { const [, y, m, d] = iso.match(ISO)!; 
 const expired = (doneISO: string, onISO: string) => onISO >= addMonths(doneISO, VALID_YEARS * 12);
 
 const MONTHS = ["ינואר", "פברואר", "מרץ", "אפריל", "מאי", "יוני", "יולי", "אוגוסט", "ספטמבר", "אוקטובר", "נובמבר", "דצמבר"];
-/** A birth date as people write it: 5.3.2010, 05/03/10, 5 במרץ 2010, 2010-03-05. Day before month. Null when it isn't clearly one. */
-export function parseBirthDate(text: string, todayISO: string): string | null {
+/** A full date as people write it: 5.3.2010, 05/03/10, 5 במרץ 2010, 2010-03-05. Day before month. Null when it isn't clearly one. */
+function parseFullDate(text: string, todayISO: string): string | null {
   const t = text.trim().replace(/מרס/g, "מרץ");
   let y: number, m: number, d: number;
   let x: RegExpMatchArray | null;
@@ -70,32 +70,49 @@ export function parseBirthDate(text: string, todayISO: string): string | null {
   else return null;
   if (y < 100) y += y <= +todayISO.slice(2, 4) ? 2000 : 1900;
   const iso = `${y}-${pad(m)}-${pad(d)}`;
-  if (!validDate(iso)) return null;
+  return validDate(iso) ? iso : null;
+}
+export function parseBirthDate(text: string, todayISO: string): string | null {
+  const iso = parseFullDate(text, todayISO);
+  if (!iso) return null;
   // Someone younger than 14 or older than 100 is a typing mistake (this year's date, a missing digit), not a student.
   if (addMonths(iso, 14 * 12) > todayISO || addMonths(iso, 100 * 12) < todayISO) return null;
   return iso;
 }
 
+/** When something was done: a full date, or "3.11" for the last third of November. Never in the future. */
+export function parsePastDate(text: string, todayISO: string): string | null {
+  const full = parseFullDate(text, todayISO);
+  if (full) return full <= todayISO ? full : null;
+  const x = text.match(/(?<![\d./-])(\d{1,2})[./](\d{1,2})(?![\d./-])/);
+  if (!x) return null;
+  for (const y of [+todayISO.slice(0, 4), +todayISO.slice(0, 4) - 1]) {
+    const iso = `${y}-${pad(+x[2])}-${pad(+x[1])}`;
+    if (validDate(iso) && iso <= todayISO) return iso;
+  }
+  return null;
+}
+
 /** What stops a practical lesson on this date. Empty = allowed. There is no override: the instructor fixes the fact, not the rule. */
 export function lessonBlockers(f: Facts, onISO: string, r: Rules): Blocker[] {
-  if (!f.approved) return [{ code: "not_approved", instructor: "עוד לא אישרת אותו" }];
+  if (!f.approved) return [{ code: "not_approved", instructor: "ההרשמה עוד לא אושרה על ידך" }];
   if (f.licensed) return [];
   const out: Blocker[] = [];
   if (!validDate(f.birthDate)) out.push({ code: "birth_missing", instructor: "חסר תאריך לידה" });
   else {
     const from = addMonths(f.birthDate, LESSON_AGE_MONTHS);
-    if (onISO < from) out.push({ code: "too_young", instructor: `מגיע לגיל 16 וחצי רק ב-${showDate(from)}`, from });
+    if (onISO < from) out.push({ code: "too_young", instructor: `גיל 16 וחצי רק ב-${showDate(from)}`, from });
   }
   if (!f.medicalSeenAt) out.push({ code: "medical_missing", instructor: "לא סומן שראית את אישור משרד התחבורה להתחיל שיעורים" });
   if (validDate(f.medicalDate) && expired(f.medicalDate, onISO)) out.push({ code: "medical_expired", instructor: `האישור הרפואי מ-${showDate(f.medicalDate)} כבר לא בתוקף (5 שנים)` });
   if (r.theoryBeforeLessons) out.push(...theory(f, onISO));
   // Terms are agreed before the first lesson. Changing them later doesn't stop someone who is already learning.
-  if (r.termsVersion && !f.hadLesson && f.termsVersion !== r.termsVersion) out.push({ code: "terms_missing", instructor: "עוד לא אישר את התנאים שלך" });
+  if (r.termsVersion && !f.hadLesson && f.termsVersion !== r.termsVersion) out.push({ code: "terms_missing", instructor: "התנאים שלך עוד לא אושרו" });
   return out;
 }
 
 function theory(f: Facts, onISO: string): Blocker[] {
-  if (!validDate(f.theoryDate)) return [{ code: "theory_missing", instructor: "לא סומן שעבר תאוריה" }];
+  if (!validDate(f.theoryDate)) return [{ code: "theory_missing", instructor: "תאוריה לא סומנה" }];
   return expired(f.theoryDate, onISO) ? [{ code: "theory_expired", instructor: `התאוריה מ-${showDate(f.theoryDate)} כבר לא בתוקף (5 שנים)` }] : [];
 }
 
@@ -105,12 +122,12 @@ export function testBlockers(f: Facts, onISO: string, r: Rules): Blocker[] {
   const out = lessonBlockers(f, onISO, { ...r, theoryBeforeLessons: true, termsVersion: null }).filter((b) => b.code !== "too_young");
   if (validDate(f.birthDate)) {
     const from = addMonths(f.birthDate, TEST_AGE_MONTHS);
-    if (onISO < from) out.push({ code: "too_young", instructor: `מגיע לגיל 16 ו-9 חודשים רק ב-${showDate(from)}`, from });
+    if (onISO < from) out.push({ code: "too_young", instructor: `גיל 16 ו-9 חודשים רק ב-${showDate(from)}`, from });
   }
-  if (!f.schoolRegisteredAt) out.push({ code: "not_registered", instructor: "לא סומן שהוא רשום בברוש" });
+  if (!f.schoolRegisteredAt) out.push({ code: "not_registered", instructor: "רישום בברוש לא סומן" });
   if (f.confirmedUnits < r.minLessons) out.push({ code: "lessons", instructor: `אושרו ${f.confirmedUnits} שיעורים מתוך ${r.minLessons}` });
-  if (r.requireInternalTest && !f.internalTestPassedAt) out.push({ code: "internal_test", instructor: "לא סומן שעבר טסט פנימי" });
-  if (!f.feePaidAt) out.push({ code: "fee", instructor: "לא סומן ששילם את אגרת הטסט" });
+  if (r.requireInternalTest && !f.internalTestPassedAt) out.push({ code: "internal_test", instructor: "טסט פנימי לא סומן" });
+  if (!f.feePaidAt) out.push({ code: "fee", instructor: "תשלום אגרת הטסט לא סומן" });
   return out;
 }
 
