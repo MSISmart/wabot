@@ -50,12 +50,13 @@ async function lessonReminders(b: Business, now: Date) {
     await db.update(schema.lessons).set({ reminderSentAt: now }).where(eq(schema.lessons.id, l.id)); // claim first: never twice
     if (l.kind === "external_test") {
       if (await messageStudent(b, s, `היי ${s.firstName} 👋 תזכורת לטסט ב${day} בשעה ${time}.\nהמועד הקובע הוא זה שב-SMS ממשרד התחבורה.\nלהגיע לפחות 10 דקות לפני, עם תעודת זהות, אישור על תשלום האגרה, ומשקפיים או עדשות אם צריך.\nאם משהו השתנה, כתוב לי ואעביר למורה. בהצלחה! 🍀`, { name: st.templates.lessonReminder, params: [s.firstName, day, time] })) sent++;
+      else await alertInstructor(b, `⚠️ לא הצלחתי לשלוח ל${fullName(s)} תזכורת לטסט ב${day} בשעה ${time}. כדאי להתקשר.`);
       continue;
     }
     const what = l.kind === "internal_test" ? "טסט פנימי" : "שיעור נהיגה";
     const ok = await messageStudent(b, s, { type: "buttons", text: `היי ${s.firstName} 👋 תזכורת: ${what} ב${day} בשעה ${time}.\n📍 איסוף מ${l.pickup || `${s.street} ${s.houseNumber}, ${s.city}`}\nמגיע/ה?`,
       buttons: [{ id: `rem:ok:${l.id}`, title: "מגיע/ה ✅" }, { id: `rem:no:${l.id}`, title: "צריך לבטל" }] },
-      { name: st.templates.lessonReminder, params: [s.firstName, day, time] });
+      { name: st.templates.lessonReminder, params: [s.firstName, day, time] }, false);
     if (ok) sent++;
   }
   return sent;
@@ -78,7 +79,7 @@ async function paymentReminders(b: Business, now: Date) {
     if (bal.lastPaymentAt && s.lastPaymentReminderAt && bal.lastPaymentAt > s.lastPaymentReminderAt && now.getTime() - bal.lastPaymentAt.getTime() < st.paymentReminderEveryDays * 86400_000) continue;
     await db.update(schema.students).set({ lastPaymentReminderAt: now }).where(eq(schema.students.id, s.id));
     const ok = await messageStudent(b, s, `היי ${s.firstName} 🙂 תזכורת ידידותית: היתרה לתשלום על השיעורים היא ${nis(bal.confirmedBalance)}.\nאם כבר שילמת, אפשר להתעלם.`,
-      { name: st.templates.paymentReminder, params: [s.firstName, nis(bal.confirmedBalance)] });
+      { name: st.templates.paymentReminder, params: [s.firstName, nis(bal.confirmedBalance)] }, false);
     if (ok) sent++;
   }
   return sent;
@@ -124,7 +125,7 @@ async function askAboutLessons(b: Business, now: Date) {
   // 30 days ahead once a week, then every day in the last two weeks: below 14 days no test can be booked.
   const today = local.toISODate()!;
   const soon = expiringDocs(st.expiries, today, 30).filter((x) => expiringDocs(st.expiries, today).some((y) => y.what === x.what) || local.weekday === 7);
-  if (soon.length) await alertInstructor(b, `⚠️ ${soon.map((x) => `${x.what} ${x.until < today ? "לא בתוקף מאז" : "בתוקף עד"} ${showDate(x.until)}`).join("\n")}\nכשנשארים 14 יום או פחות אי אפשר להזמין טסט לתלמידים. אחרי החידוש צריך לעדכן את בית הספר ואת התאריך בהגדרות.`);
+  if (soon.length) await alertInstructor(b, `⚠️ ${soon.map((x) => `${x.what} ${x.until < today ? "לא בתוקף מאז" : "בתוקף עד"} ${showDate(x.until)}`).join("\n")}\nכשנשארים 14 יום או פחות אי אפשר להזמין טסט לתלמידים. אחרי החידוש צריך לעדכן את בית הספר ואת התאריך בהגדרות.`, false);
 }
 
 async function dailySummary(b: Business, now: Date) {
@@ -136,7 +137,9 @@ async function dailySummary(b: Business, now: Date) {
   const tomorrow = local.plus({ days: 1 }).startOf("day");
   const rows = (await lessonsBetween(b, tomorrow.toJSDate(), tomorrow.endOf("day").toJSDate())).filter(({ l }) => l.status === "booked");
   await logEvent(b.id, "info", "daily_summary", "סיכום יומי נשלח", { day });
-  const lines = rows.map(({ l, s }) => `${DateTime.fromJSDate(l.startAt, { zone: b.timezone }).toFormat("HH:mm")} ${fullName(s)}${l.units !== 100 ? ` (${l.units / 100})` : ""}`);
-  await alertInstructor(b, rows.length ? `מחר, ${DAY_WORD(tomorrow.toISODate()!, b.timezone)}: ${rows.length} שיעורים\n${lines.join("\n")}` : `מחר, ${DAY_WORD(tomorrow.toISODate()!, b.timezone)}, אין שיעורים.`);
+  const lines = rows.map(({ l, s }) => `${DateTime.fromJSDate(l.startAt, { zone: b.timezone }).toFormat("HH:mm")} ${fullName(s)}${kindLabel(l) ? ` (${kindLabel(l)})` : l.units !== 100 ? ` (${l.units / 100})` : ""}`);
+  const text = rows.length ? `מחר, ${DAY_WORD(tomorrow.toISODate()!, b.timezone)}: ${rows.length === 1 ? "שיעור אחד" : `${rows.length} שיעורים`}\n${lines.join("\n")}` : `מחר, ${DAY_WORD(tomorrow.toISODate()!, b.timezone)}, אין שיעורים.`;
+  // WhatsApp lets the bot write first only within 24 hours of his last message. Without a template one tap a day keeps it open.
+  await alertInstructor(b, st.templates.instructorAlert ? text : { type: "buttons", text: `${text}\n\nלחיצה אחת ביום שומרת שההתראות ימשיכו להגיע.`, buttons: [{ id: "seen", title: "ראיתי 👍" }] }, false);
   return 1;
 }

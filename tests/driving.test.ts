@@ -503,7 +503,7 @@ describe("instructor commands", () => {
     let m = await ins("גל עבר טסט");
     expect(m.type).toBe("buttons"); // congratulating the wrong student can't be taken back quietly: always asked
     m = await tap(INSTRUCTOR, ids(m)[0]);
-    expect(m.text).toContain("עבר טסט");
+    expect(m.text).toContain("הטסט סומן כעבר");
     m = await ins("בלה בלה");
     expect(m.text).toContain("הפקודות שלי");
     setDrivingAiFake((kind) => kind === "instructor_command" ? { command: "payment", student: "שירה", amount: 250, method: "מזומן", date: null, time: null, time_to: null, units: null, text: null } : null);

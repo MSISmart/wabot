@@ -39,7 +39,7 @@ export async function lastUndoable(b: Business) {
   return e ? { id: e.id, at: e.createdAt, ...(e.data as unknown as Undoable) } : null;
 }
 
-export type UndoResult = { ok: true; label: string; told: boolean; student?: Student } | { ok: false; why: "gone" | "changed" | "taken"; label?: string };
+export type UndoResult = { ok: true; label: string; told: boolean; /** there was something to tell the student */ meant?: boolean; student?: Student } | { ok: false; why: "gone" | "changed" | "taken"; label?: string };
 export async function undo(b: Business, eventId: string): Promise<UndoResult> {
   const db = await getDb();
   const r = await db.transaction(async (tx): Promise<UndoResult & { tell?: string; sid?: string }> => {
@@ -73,5 +73,5 @@ export async function undo(b: Business, eventId: string): Promise<UndoResult> {
   await logEvent(b.id, "info", "undone", `בוטל: ${r.label}`);
   const [student] = r.sid ? await db.select().from(schema.students).where(eq(schema.students.id, r.sid)).limit(1) : [];
   const told = !!student && !!r.tell && await messageStudent(b, student, `תיקון: ${r.tell}`, { name: settingsOf(b).templates.studentNotice, params: [student.firstName, r.tell] });
-  return { ok: true, label: r.label, told, student };
+  return { ok: true, label: r.label, told, meant: !!r.tell, student };
 }
